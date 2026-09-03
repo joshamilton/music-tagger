@@ -15,6 +15,7 @@ import sys
 import subprocess
 import tempfile
 import unicodedata
+import uuid
 import json
 import pandas as pd
 import mutagen
@@ -30,7 +31,10 @@ import csv
 
 logger = logging.getLogger(__name__)
 
+# Progress-logging cadence: emit a milestone line every Nth track / album in
+# long loops. Shared by every command that walks the library.
 TRACK_MILESTONE_INTERVAL = 1000
+ALBUM_MILESTONE_INTERVAL = 100
 
 def get_repo_root():
     """
@@ -151,6 +155,53 @@ def normalize_nfc(value):
     if isinstance(value, str):
         return unicodedata.normalize('NFC', value)
     return value
+
+################################################################################
+### Tag reads
+################################################################################
+
+def get_tag(audio, *keys):
+    """Return the first non-empty tag value for any of the given keys (case-insensitive)."""
+    if audio.tags is None:
+        return None
+    lower_map = {k.lower(): k for k in audio.tags.keys()}
+    for key in keys:
+        actual = lower_map.get(key.lower())
+        if actual is None:
+            continue
+        values = audio.tags.get(actual)
+        if not values:
+            continue
+        value = str(values[0]).strip()
+        if value:
+            return normalize_nfc(value)
+    return None
+
+
+def get_all_tag_values(audio, *keys):
+    """
+    Return every value of the first present tag among keys, joined with '; '.
+
+    Each value is stripped and NFC-normalized; empties are dropped. Returns
+    None if none of the keys are present with a non-empty value. Use this
+    for tags that legitimately hold more than one value (e.g. ARTIST);
+    get_tag returns only the first value.
+    """
+    if audio.tags is None:
+        return None
+    lower_map = {k.lower(): k for k in audio.tags.keys()}
+    for key in keys:
+        actual = lower_map.get(key.lower())
+        if actual is None:
+            continue
+        values = [
+            normalize_nfc(str(value).strip())
+            for value in (audio.tags.get(actual) or [])
+            if str(value).strip()
+        ]
+        if values:
+            return '; '.join(values)
+    return None
 
 ################################################################################
 ### Album layout and disc/track number helpers
@@ -422,4 +473,55 @@ def remove_empty_tags():
     with open('failure.csv', 'w', newline='', encoding='utf-8-sig') as csvfile:
         writer = csv.writer(csvfile)
         for file_path in sorted(failed_paths):
-            writer.writerow([file_path])  
+            writer.writerow([file_path])
+
+################################################################################
+### Case-only rename helpers (case-insensitive shares)
+################################################################################
+
+def same_fs_object(path_a, path_b):
+    """
+    True when both paths resolve to the same file on disk.
+
+    Used to tell a real name collision apart from a rename that only
+    changes case: on a case-insensitive share os.path.exists(dest) is
+    already true because dest resolves back to src itself. Shared by
+    standardize.py and standardize_popular.py's rename/move apply logic.
+    """
+    try:
+        return os.path.samefile(path_a, path_b)
+    except OSError:
+        return False
+
+
+def rename_case_only(src, dest):
+    """
+    Rename src -> dest when the two names differ only by case (or another
+    form the share folds together), so dest already appears to exist
+    because it resolves to src. A direct os.rename is refused or a no-op
+    on such a share, so move src to a temporary name first.
+
+    If dest still resolves to something once src is out of the way, it was
+    a genuinely separate file after all: undo and report the collision.
+    """
+    parent = os.path.dirname(dest) or '.'
+    temp_path = os.path.join(parent, f".std_rename_{uuid.uuid4().hex}")
+    try:
+        os.rename(src, temp_path)
+    except OSError as e:
+        return [f"{src} -> {dest}: {e}"]
+    if os.path.exists(dest):
+        try:
+            os.rename(temp_path, src)
+        except OSError:
+            pass
+        return [f"destination already exists: {dest}"]
+    try:
+        os.rename(temp_path, dest)
+    except OSError as e:
+        try:
+            os.rename(temp_path, src)
+        except OSError:
+            pass
+        return [f"{src} -> {dest}: {e}"]
+    return []

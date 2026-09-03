@@ -50,7 +50,6 @@ from src.standardize import (
     planned_renames_from_dir,
     read_rename_list,
     remap_soloists_field,
-    rename_case_only,
     resolve_album_title,
     run,
     sanitize_component,
@@ -488,21 +487,6 @@ def test_apply_file_rename_case_only_change(tmp_path):
     assert errors == []
     assert os.listdir(album) == ["Una Mattina.cue"]
 
-
-def test_rename_case_only_aborts_on_real_collision(tmp_path):
-    # rename_case_only is only entered once the caller believes dest
-    # resolves to src. If that was wrong and dest is a separate file, the
-    # move-aside re-check must catch it and put src back.
-    src = tmp_path / "a.cue"
-    src.write_text("a")
-    dest = tmp_path / "b.cue"
-    dest.write_text("b")
-
-    errors = rename_case_only(str(src), str(dest))
-
-    assert errors == ["destination already exists: " + str(dest)]
-    assert src.read_text() == "a"
-    assert dest.read_text() == "b"
 
 ################################################################################
 ### Scoped live rename (retag-touched albums)

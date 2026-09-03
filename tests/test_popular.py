@@ -7,6 +7,8 @@
 ### Import packages
 ################################################################################
 
+import unicodedata
+
 from src.popular import (
     PopularPath,
     decompose_popular_track_path,
@@ -130,6 +132,20 @@ def test_path_outside_root_returns_none():
 
 def test_path_is_root_itself_returns_none():
     assert decompose_popular_track_path(ROOT, ROOT) is None
+
+def test_nfd_path_segments_are_normalized_to_nfc():
+    # An SMB share returns folder names decomposed (NFD); tag values are
+    # NFC. decompose must return NFC so the two compare equal downstream.
+    nfd_artist = unicodedata.normalize('NFD', "Ulvaeus, Björn")
+    nfd_album = unicodedata.normalize('NFD', "[1974] Wåterloo")
+    assert nfd_artist != unicodedata.normalize('NFC', "Ulvaeus, Björn")  # sanity
+
+    result = decompose_popular_track_path(
+        f"{ROOT}/Jazz/Bebop/{nfd_artist}/{nfd_album}/01 - Track.flac", ROOT,
+    )
+    assert result.artist == unicodedata.normalize('NFC', "Ulvaeus, Björn")
+    assert result.album_basename == unicodedata.normalize('NFC', "[1974] Wåterloo")
+    assert result.artist == unicodedata.normalize('NFC', result.artist)
 
 ################################################################################
 ### resolve_library_root

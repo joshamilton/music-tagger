@@ -22,13 +22,13 @@ from mutagen.flac import FLAC
 from tqdm import tqdm
 
 from schema import get_schema, to_snake_case
-from standardize import get_tag
 from utils import (
     TRACK_MILESTONE_INTERVAL,
     find_flac_files,
+    get_all_tag_values,
     get_audio_md5,
+    get_tag,
     is_missing_checksum,
-    normalize_nfc,
     repair_missing_checksum,
 )
 
@@ -65,29 +65,6 @@ LIBRARY_TYPE_META_KEY = 'library_type'
 ################################################################################
 ### Define functions
 ################################################################################
-
-def get_all_tag_values(audio, *keys):
-    """
-    Return every value of the first present tag among keys, joined with '; '.
-
-    Each value is stripped and NFC-normalized; empties are dropped. Returns
-    None if none of the keys are present with a non-empty value.
-    """
-    if audio.tags is None:
-        return None
-    lower_map = {key.lower(): key for key in audio.tags.keys()}
-    for key in keys:
-        actual = lower_map.get(key.lower())
-        if actual is None:
-            continue
-        values = [
-            normalize_nfc(str(value).strip())
-            for value in (audio.tags.get(actual) or [])
-            if str(value).strip()
-        ]
-        if values:
-            return '; '.join(values)
-    return None
 
 def build_track_row(path, schema=CLASSICAL_SCHEMA):
     """

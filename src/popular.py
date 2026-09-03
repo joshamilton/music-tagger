@@ -15,6 +15,8 @@ import os
 import re
 from dataclasses import dataclass
 
+from utils import normalize_nfc
+
 ################################################################################
 ### Constants
 ################################################################################
@@ -82,7 +84,10 @@ def resolve_library_root(dir_path, schema):
     """
     current = os.path.abspath(dir_path)
     while True:
-        if os.path.basename(current) in schema.super_genres:
+        # normalize_nfc: a folder name enumerated off an SMB share (or a
+        # --dir tab-completed on macOS) can be NFD, while schema keys are
+        # NFC; compare in one form.
+        if normalize_nfc(os.path.basename(current)) in schema.super_genres:
             return os.path.dirname(current)
         parent = os.path.dirname(current)
         if parent == current:
@@ -136,7 +141,11 @@ def decompose_popular_track_path(path, root_dir):
     if rel == os.curdir or rel.startswith(os.pardir + os.sep) or rel == os.pardir:
         return None
 
-    segments = rel.split(os.sep)
+    # normalize_nfc: names enumerated off an SMB share come back decomposed
+    # (NFD), while tag values (utils.get_tag) and schema keys are NFC.
+    # Normalize here, the single funnel for every PopularPath field, so
+    # every downstream folder-vs-tag comparison is normalization-safe.
+    segments = [normalize_nfc(segment) for segment in rel.split(os.sep)]
     if len(segments) < 2:
         return None
 

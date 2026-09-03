@@ -21,13 +21,16 @@ from mutagen.flac import FLAC
 from tqdm import tqdm
 
 from utils import (
+    ALBUM_MILESTONE_INTERVAL,
     TRACK_MILESTONE_INTERVAL,
     album_folder_for_file,
     filenames_match,
     find_flac_files,
-    normalize_nfc,
+    get_tag,
     parse_disc_number,
     parse_track_number,
+    rename_case_only,
+    same_fs_object,
     track_pad_width,
     walk_with_progress,
 )
@@ -171,8 +174,6 @@ def is_album_folder(directory):
     return has_flac_files(directory) or bool(find_disc_children(directory))
 
 
-ALBUM_MILESTONE_INTERVAL = 100
-
 def find_album_folders(root_dir):
     """
     Walk root_dir and return album folder paths (with or without disc children).
@@ -256,24 +257,6 @@ def row_dest(row):
 ################################################################################
 ### Tag helpers
 ################################################################################
-
-def get_tag(audio, *keys):
-    """Return the first non-empty tag value for any of the given keys (case-insensitive)."""
-    if audio.tags is None:
-        return None
-    lower_map = {k.lower(): k for k in audio.tags.keys()}
-    for key in keys:
-        actual = lower_map.get(key.lower())
-        if actual is None:
-            continue
-        values = audio.tags.get(actual)
-        if not values:
-            continue
-        value = str(values[0]).strip()
-        if value:
-            return normalize_nfc(value)
-    return None
-
 
 def _read_naming_tags(audio):
     """
@@ -1308,55 +1291,6 @@ def _apply_renames_in_parent(parent, renames):
             errors.append(f"{row_src(r)} -> {final_path}: {e}")
 
     return errors
-
-
-def same_fs_object(path_a, path_b):
-    """
-    True when both paths resolve to the same file on disk.
-
-    Used to tell a real name collision apart from a rename that only
-    changes case: on a case-insensitive share os.path.exists(dest) is
-    already true because dest resolves back to src itself. Shared with
-    standardize_popular.py's genre-move/grouping-rename apply logic, which
-    needs the same case-only-collision handling.
-    """
-    try:
-        return os.path.samefile(path_a, path_b)
-    except OSError:
-        return False
-
-
-def rename_case_only(src, dest):
-    """
-    Rename src -> dest when the two names differ only by case (or another
-    form the share folds together), so dest already appears to exist
-    because it resolves to src. A direct os.rename is refused or a no-op
-    on such a share, so move src to a temporary name first.
-
-    If dest still resolves to something once src is out of the way, it was
-    a genuinely separate file after all: undo and report the collision.
-    """
-    parent = os.path.dirname(dest) or '.'
-    temp_path = os.path.join(parent, f".std_rename_{uuid.uuid4().hex}")
-    try:
-        os.rename(src, temp_path)
-    except OSError as e:
-        return [f"{src} -> {dest}: {e}"]
-    if os.path.exists(dest):
-        try:
-            os.rename(temp_path, src)
-        except OSError:
-            pass
-        return [f"destination already exists: {dest}"]
-    try:
-        os.rename(temp_path, dest)
-    except OSError as e:
-        try:
-            os.rename(temp_path, src)
-        except OSError:
-            pass
-        return [f"{src} -> {dest}: {e}"]
-    return []
 
 
 def _apply_one_rename(row, source_exists):

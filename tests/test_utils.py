@@ -14,9 +14,10 @@ import unicodedata
 import pytest
 
 from src.utils import (
-    album_folder_for_file, filenames_match, get_audio_md5, get_repo_root,
-    is_missing_checksum, normalize_nfc, parse_disc_number, parse_track_number,
-    repair_missing_checksum, setup_logging, track_pad_width, walk_with_progress,
+    album_folder_for_file, filenames_match, get_all_tag_values, get_audio_md5,
+    get_repo_root, get_tag, is_missing_checksum, normalize_nfc, parse_disc_number,
+    parse_track_number, rename_case_only, repair_missing_checksum, setup_logging,
+    track_pad_width, walk_with_progress,
 )
 
 from tests.conftest import FakeAudio, FakeCompletedProcess, make_flac_side_effect, mock_sox_failure, mock_sox_success
@@ -63,6 +64,52 @@ def test_normalize_nfc_normalizes_string():
 
 def test_normalize_nfc_passes_through_non_string():
     assert normalize_nfc(None) is None
+
+################################################################################
+### get_tag / get_all_tag_values
+################################################################################
+
+def test_get_tag_first_present_key_case_insensitive():
+    audio = FakeAudio({'ARTIST': ['Davis, Miles', 'Coltrane, John']})
+    assert get_tag(audio, 'artist') == 'Davis, Miles'
+
+def test_get_tag_missing_returns_none():
+    assert get_tag(FakeAudio({'ALBUM': ['X']}), 'ARTIST') is None
+
+def test_get_all_tag_values_single_value():
+    audio = FakeAudio({'ARTIST': ['Davis, Miles']})
+    assert get_all_tag_values(audio, 'ARTIST') == 'Davis, Miles'
+
+def test_get_all_tag_values_joins_multiple_values_and_normalizes():
+    nfd = unicodedata.normalize('NFD', "Björk")
+    audio = FakeAudio({'ARTIST': ['Davis, Miles', nfd]})
+    assert get_all_tag_values(audio, 'ARTIST') == 'Davis, Miles; ' + unicodedata.normalize('NFC', "Björk")
+
+def test_get_all_tag_values_missing_returns_none():
+    assert get_all_tag_values(FakeAudio({'ALBUM': ['X']}), 'ARTIST') is None
+
+def test_get_all_tag_values_falls_back_to_later_key():
+    audio = FakeAudio({'ALBUM ARTIST': ['Various Artists']})
+    assert get_all_tag_values(audio, 'ALBUMARTIST', 'ALBUM ARTIST') == 'Various Artists'
+
+################################################################################
+### rename_case_only
+################################################################################
+
+def test_rename_case_only_aborts_on_real_collision(tmp_path):
+    # rename_case_only is only entered once the caller believes dest
+    # resolves to src. If that was wrong and dest is a separate file, the
+    # move-aside re-check must catch it and put src back.
+    src = tmp_path / "a.cue"
+    src.write_text("a")
+    dest = tmp_path / "b.cue"
+    dest.write_text("b")
+
+    errors = rename_case_only(str(src), str(dest))
+
+    assert errors == ["destination already exists: " + str(dest)]
+    assert src.read_text() == "a"
+    assert dest.read_text() == "b"
 
 ################################################################################
 ### parse_disc_number / album_folder_for_file

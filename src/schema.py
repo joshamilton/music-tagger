@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 import yaml
 
-from utils import get_repo_root
+from utils import get_repo_root, normalize_nfc
 
 ################################################################################
 ### Constants
@@ -166,12 +166,16 @@ def _parse_genres(raw_genres, library_type):
 
     genres = {}
     genre_to_super_genre = {}
-    for super_genre, genre_list in raw_genres.items():
+    for raw_super_genre, genre_list in raw_genres.items():
         if not isinstance(genre_list, list) or not genre_list:
             raise ValueError(
                 f"library-schema.yml: '{library_type}.genres' entry for "
-                f"'{super_genre}' is not a non-empty list."
+                f"'{raw_super_genre}' is not a non-empty list."
             )
+        # NFC-normalize the names here so they compare equal to folder
+        # names read off the filesystem (which an SMB share returns as NFD).
+        super_genre = normalize_nfc(raw_super_genre)
+        genre_list = [normalize_nfc(genre) for genre in genre_list]
         genres[super_genre] = frozenset(genre_list)
         for genre in genre_list:
             existing = genre_to_super_genre.get(genre)
@@ -237,7 +241,9 @@ def _build_schema(library_type, raw):
         super_genres=super_genres,
         allowed_genres=allowed_genres,
         genre_to_super_genre=genre_to_super_genre,
-        allowed_groupings=frozenset(raw.get('groupings') or []),
+        allowed_groupings=frozenset(
+            normalize_nfc(name) for name in (raw.get('groupings') or [])
+        ),
     )
 
 
