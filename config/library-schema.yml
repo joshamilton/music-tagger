@@ -1,0 +1,267 @@
+# library-schema.yml
+# Copyright (c) 2026, Joshua J Hamilton
+#
+# Per-library tag and field schema. This is the single source of truth for
+# the field lists used by:
+#   - cleanup:  allowed_tags is the keep-list; any FLAC tag not in it is stripped
+#   - read:     allowed_tags is also the column set of the read-mode spreadsheet
+#   - catalog:  catalog_fields are the columns of the SQLite/XLSX catalog;
+#               unique_tabs are the extra XLSX summary tabs
+#   - standardize --check genre (popular only): genres is the allowed
+#               Super-Genre / Genre structure
+#
+# Each catalog_fields entry is either:
+#   - a bare display name  (the tag is read from a Vorbis key of the same name,
+#     matched case-insensitively), or
+#   - {name: <display name>, keys: [<Vorbis key>, ...], multivalue: <bool>}
+#     - keys: when the on-disk key differs from the display name
+#       (e.g. "Album Artist" is stored as ALBUMARTIST)
+#     - multivalue: true keeps every value of the tag, joined with "; ";
+#       a unique_tabs tab containing that field gets one row per value
+#
+# Display names stay Title-case so the snake_case catalog column names come out
+# clean (e.g. "Album Artist" -> album_artist, "Catalog #" -> catalog_number).
+#
+# The XLSX always gets a per-track "Tracks" tab plus one summary tab per
+# unique_tabs entry. A unique_tabs entry is either:
+#   - a list of catalog field names: one row per distinct combination of
+#     those fields (a single-field list gives that field's distinct values), or
+#   - a map {combine: [field, ...]}: every distinct value of every listed
+#     field pooled into one deduped column, named after the first field --
+#     used for popular's "Unique Artists", which pools the ARTIST and
+#     ALBUMARTIST tags.
+#
+# genres (popular only): Super-Genre folder name -> list of allowed Genre
+# names. Keys are the exact on-disk Super-Genre folder names. Used by
+# `standardize --library-type popular --check genre`.
+#
+# groupings (popular only): allowed Grouping folder names (the optional
+# folder directly under Artist, e.g. Studio/Live/Compilation/Box Set). Used
+# by `standardize --library-type popular --check groupings`.
+
+classical:
+  allowed_tags:
+    - Composer
+    - Album
+    - Year Recorded
+    - Orchestra
+    - Conductor
+    - Soloists
+    - Arranger
+    - Genre
+    - DiscNumber
+    - TrackNumber
+    - Title
+    - TrackTitle
+    - Work
+    - Work Number
+    - InitialKey
+    - "Catalog #"
+    - Opus
+    - Opus Number
+    - Epithet
+    - Movement
+    - track transition duration
+    - tool name
+  catalog_fields:
+    - Composer
+    - Album
+    - Year Recorded
+    - Orchestra
+    - Conductor
+    - Soloists
+    - Arranger
+    - Genre
+    - DiscNumber
+    - TrackNumber
+    - Title
+    - TrackTitle
+    - Work
+    - Work Number
+    - InitialKey
+    - "Catalog #"
+    - Opus
+    - Opus Number
+    - Epithet
+    - Movement
+  unique_tabs:
+    Unique Works:
+      - Composer
+      - Genre
+      - Arranger
+      - Work
+      - Work Number
+      - InitialKey
+      - "Catalog #"
+      - Opus
+      - Opus Number
+      - Epithet
+      - Movement
+
+popular:
+  allowed_tags:
+    - ARTIST
+    - ALBUM
+    - TITLE
+    - DATE
+    - GENRE
+    - TRACKNUMBER
+    - DISCNUMBER
+    - ALBUMARTIST
+  # Allowed Grouping folder names (the folder directly under Artist, e.g.
+  # Studio/Live/Compilation/Box Set). Reconciled against the disk by
+  # `standardize --library-type popular --check groupings`, not by catalog.
+  groupings:
+    - Box Set
+    - Compilation
+    - Live
+    - Studio
+  # Allowed Super-Genre folders and their allowed Genre names, taken as
+  # written from super-genres.md. Not reconciled against the disk here --
+  # `standardize --check genre` is the tool that finds the drift.
+  genres:
+    "Americana, Bluegrass, Blues, Country, Folk":
+      - Americana
+      - Bluegrass
+      - Blues
+      - Cajun
+      - Country
+      - Folk
+      - Western Swing
+      - Zydeco
+    "Classical, Instrumental, New Age":
+      - Classical
+      - Classical Crossover
+      - New Age
+      - Soundtrack
+      - Symphonic Rock
+    Electronic:
+      - Ambient
+      - Electronic
+      - House
+      - Krautrock
+      - Trip Hop
+    "Gospel, R&B, Soul, Funk":
+      - Gospel
+      - Funk
+      - R&B
+      - Soul
+    Jazz:
+      - Acid Jazz
+      - Avant-Garde Jazz
+      - Bebop
+      - Big Band
+      - Bossa Nova
+      - Chamber Jazz
+      - Cool Jazz
+      - Dixieland Jazz
+      - Free Jazz
+      - Fusion
+      - Hard Bop
+      - Jazz
+      - Jazz-Funk
+      - Latin Jazz
+      - Modal Jazz
+      - Nu Jazz
+      - Post-Bop
+      - Ragtime
+      - Smooth Jazz
+      - Soul Jazz
+      - Swing
+      - Swing Revival
+      - Third Stream
+    Metal:
+      - Alternative Metal
+      - Black Metal
+      - Death Metal
+      - Doom Metal
+      - Gothic Metal
+      - Heavy Metal
+      - Industrial Metal
+      - Melodic Death Metal
+      - Metalcore
+      - Neoclassical Metal
+      - Pirate Metal
+      - Post-Metal
+      - Power Metal
+      - Progressive Folk
+      - Progressive Metal
+      - Symphonic Metal
+      - Symphonic Power Metal
+      - Thrash Metal
+    Popular:
+      - Comedy
+      - Folk Pop
+      - Holiday
+      - Indie Pop
+      - Pop
+    "Hip-Hop, Rap":
+      - Hip-Hop
+      - Rap
+    Rock:
+      - Alternative Rock
+      - Blues Rock
+      - Canterbury Scene
+      - Country Rock
+      - Experimental Rock
+      - Folk Rock
+      - Gothic Rock
+      - Gulf and Western
+      - Hard Rock
+      - Heartland Rock
+      - Indie Folk
+      - Indie Rock
+      - Instrumental Rock
+      - Jazz Rock
+      - Latin Rock
+      - Neo-Progressive Rock
+      - New Wave
+      - Pop Rock
+      - Pop-Punk
+      - Post-Rock
+      - Progressive Rock
+      - Psychedelic Rock
+      - Punk Rock
+      - Rock
+      - Rockabilly
+      - Rock in Opposition
+      - Southern Rock
+    World Music:
+      - Calypso
+      - Celtic
+      - Celtic Punk
+      - Celtic Rock
+      - Desert Blues
+      - Ethio-Jazz
+      - Flamenco
+      - Fourth World
+      - Latin
+      - Mbube
+      - Mongolian Folk
+      - Nordic Folk
+      - Reggae
+      - World Music
+  catalog_fields:
+    - {name: Artist, keys: [ARTIST], multivalue: true}
+    - {name: Album Artist, keys: [ALBUMARTIST, "ALBUM ARTIST"]}
+    - {name: Album, keys: [ALBUM]}
+    - {name: Title, keys: [TITLE]}
+    - {name: Date, keys: [DATE]}
+    - {name: Genre, keys: [GENRE]}
+    - {name: Track Number, keys: [TRACKNUMBER]}
+    - {name: Disc Number, keys: [DISCNUMBER]}
+  # Single-column lists of distinct tag values, to drive tagging of new
+  # imports. Unique Artists pools ARTIST and ALBUMARTIST into one column.
+  unique_tabs:
+    Unique Genres:
+      - Genre
+    Unique Artists:
+      combine:
+        - Artist
+        - Album Artist
+    Unique Dates:
+      - Date
+    Unique Albums:
+      - Album
+    Unique Titles:
+      - Title

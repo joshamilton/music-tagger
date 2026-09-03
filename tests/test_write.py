@@ -112,3 +112,56 @@ def test_update_tags_unreadable_file_reported_not_fatal(tmp_path):
 
     assert str(bad) in failed_df.index
     assert str(good) in successful_df.index
+
+################################################################################
+### update_tags: track-number padding
+################################################################################
+
+def test_update_tags_pads_track_number_to_album_width(tmp_path):
+    # An album whose widest track number is 10 pads every track to two digits.
+    t3 = make_track_copy(tmp_path, name="3 - Old.flac")
+    t10 = make_track_copy(tmp_path, name="10 - Old.flac")
+    tags_df = pd.DataFrame(
+        {'Work': ['Three', 'Ten'], 'TrackNumber': ['3', '10']},
+        index=[str(t3), str(t10)],
+    )
+
+    update_tags(tags_df)
+
+    names = sorted(p.name for p in tmp_path.glob("*.flac"))
+    assert names == ["03 - Three.flac", "10 - Ten.flac"]
+    assert mutagen.flac.FLAC(str(tmp_path / "03 - Three.flac"))['TrackNumber'][0] == '03'
+
+
+def test_update_tags_pads_track_number_width_three(tmp_path):
+    t1 = make_track_copy(tmp_path, name="1 - Old.flac")
+    t100 = make_track_copy(tmp_path, name="100 - Old.flac")
+    tags_df = pd.DataFrame(
+        {'Work': ['One', 'Hundred'], 'TrackNumber': ['1', '100']},
+        index=[str(t1), str(t100)],
+    )
+
+    update_tags(tags_df)
+
+    names = sorted(p.name for p in tmp_path.glob("*.flac"))
+    assert names == ["001 - One.flac", "100 - Hundred.flac"]
+
+
+def test_update_tags_pads_each_album_by_its_own_width(tmp_path):
+    small = tmp_path / "Small"
+    big = tmp_path / "Big"
+    small.mkdir()
+    big.mkdir()
+    a = make_track_copy(small, name="2 - Old.flac")
+    b1 = make_track_copy(big, name="2 - Old.flac")
+    b2 = make_track_copy(big, name="20 - Old.flac")
+    tags_df = pd.DataFrame(
+        {'Work': ['A', 'B1', 'B2'], 'TrackNumber': ['2', '2', '20']},
+        index=[str(a), str(b1), str(b2)],
+    )
+
+    update_tags(tags_df)
+
+    assert (small / "2 - A.flac").is_file()       # widest track in Small is 2
+    assert (big / "02 - B1.flac").is_file()        # widest track in Big is 20
+    assert (big / "20 - B2.flac").is_file()

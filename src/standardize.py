@@ -20,7 +20,17 @@ from collections import Counter, defaultdict
 from mutagen.flac import FLAC
 from tqdm import tqdm
 
-from utils import TRACK_MILESTONE_INTERVAL, filenames_match, find_flac_files, normalize_nfc, walk_with_progress
+from utils import (
+    TRACK_MILESTONE_INTERVAL,
+    album_folder_for_file,
+    filenames_match,
+    find_flac_files,
+    normalize_nfc,
+    parse_disc_number,
+    parse_track_number,
+    track_pad_width,
+    walk_with_progress,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,8 +40,8 @@ logger = logging.getLogger(__name__)
 
 AUDIO_EXTENSIONS = {'.flac', '.ape', '.wv', '.wav', '.iso', '.m4a'}
 CUE_LOG_EXTENSIONS = {'.cue', '.log'}
-DISC_LIKE_PATTERN = re.compile(r'^(?:CD|Disc|Disk)\s*(\d+)\b.*', re.IGNORECASE)
 YEAR_PATTERN = re.compile(r'\d{4}')
+TRACK_FILE_PATTERN = re.compile(r'^(\d+)( - .*)$')
 
 CSV_FIELDNAMES = [
     'path',
@@ -122,22 +132,6 @@ def find_cue_log_files(directory):
     return sorted(cues), sorted(logs)
 
 
-def parse_disc_number(folder_name):
-    """
-    Extract the disc number from a disc-like folder name.
-
-    Args:
-        folder_name (str): Immediate child folder name.
-
-    Returns:
-        int or None: Disc number if the name matches DISC_LIKE_PATTERN.
-    """
-    match = DISC_LIKE_PATTERN.match(folder_name)
-    if match:
-        return int(match.group(1))
-    return None
-
-
 def find_disc_children(album_path):
     """
     Return list of (folder_name, disc_number) for disc-like children with audio.
@@ -200,13 +194,6 @@ def find_album_folders_with_discs(root_dir):
         if find_disc_children(path)
     ]
 
-
-def album_folder_for_file(file_path):
-    """Album folder containing file_path: its parent, or grandparent if the parent is a disc folder."""
-    parent = os.path.dirname(file_path)
-    if parse_disc_number(os.path.basename(parent)) is not None:
-        return os.path.dirname(parent)
-    return parent
 
 ################################################################################
 ### Disc mapping
@@ -1091,16 +1078,76 @@ def _stage_disc_number(audio, target):
     return True
 
 
+def _stage_track_number(audio, target):
+    """
+    Force an open FLAC's TrackNumber tag to `target` in place. Does not save.
+
+    Args:
+        audio: An open mutagen FLAC.
+        target (str|None): Zero-padded track number to write, or None to
+            leave the tag untouched (track number missing or unparseable).
+
+    Returns:
+        bool: True if the tag was changed.
+    """
+    if target is None:
+        return False
+    current = get_tag(audio, 'TrackNumber', 'tracknumber')
+    if current == target:
+        return False
+    audio['TrackNumber'] = target
+    return True
+
+
+def _rename_track_file(path, padded_number):
+    """
+    Rename a track file so its leading number matches the padded TrackNumber
+    tag ("07 - Title.flac" -> "007 - Title.flac"). Only the digits before the
+    first " - " are changed; a file whose name is not "<digits> - ..." is
+    left alone.
+
+    Args:
+        path (str): Current path to the track file.
+        padded_number (str): Zero-padded track number to use as the prefix.
+
+    Returns:
+        str or None: An error message, or None on success / nothing to do.
+    """
+    directory, name = os.path.split(path)
+    match = TRACK_FILE_PATTERN.match(name)
+    if not match:
+        return None
+    new_name = f"{padded_number}{match.group(2)}"
+    if filenames_match(name, new_name):
+        return None
+    dest = os.path.join(directory, new_name)
+    if os.path.exists(dest):
+        return f"cannot rename track file, target already exists: {dest}"
+    try:
+        os.rename(path, dest)
+    except OSError as e:
+        return f"{path} -> {dest}: {e}"
+    return None
+
+
 def _collect_and_normalize_album(album_path):
     """
-    Walk every FLAC under album_path exactly once. For each file: read the
-    naming tags, normalize its Soloists order and its DiscNumber tag in
-    place, and save once if either changed.
+    Handle every FLAC under album_path with a single open per file. In one
+    walk, open each file, read its naming tags and its track number, and
+    keep the open handle. Then, once the album's track-number pad width is
+    known, normalize each file's Soloists, DiscNumber and TrackNumber tags
+    in place, save once if anything changed, and rename the track file so
+    its leading number matches the padded TrackNumber tag.
 
     DiscNumber target: on a multi-disc album, the disc-folder number
     zero-padded to that album's "Disc NN" width; on a single-disc album,
     None (the tag is stripped). A FLAC directly in a multi-disc album
     folder (not under any "Disc N") keeps its DiscNumber, with a warning.
+
+    TrackNumber target: the track number zero-padded to this album's widest
+    track number, counting every disc so all discs share one width (the same
+    idea as disc_pad_width for disc folders). A missing or unparseable track
+    number is left untouched.
 
     Args:
         album_path (str): Path to the album directory.
@@ -1120,6 +1167,7 @@ def _collect_and_normalize_album(album_path):
     else:
         disc_targets = None
 
+    opened = []          # (path, audio, in_disc_zone, disc_target, track_number)
     track_tags = []
     errors = []
     for dirpath, _dirnames, filenames in os.walk(album_path):
@@ -1136,32 +1184,48 @@ def _collect_and_normalize_album(album_path):
                 continue
 
             track_tags.append(_read_naming_tags(audio))
+            number = parse_track_number(get_tag(audio, 'TrackNumber', 'tracknumber'))
+            opened.append((path, audio, in_disc_zone, target, number))
 
-            changed = _stage_soloists_normalization(audio)
-            if in_disc_zone:
-                if _stage_disc_number(audio, target):
-                    changed = True
-            else:
-                logger.warning(
-                    f"DiscNumber left as-is (FLAC not inside a Disc folder "
-                    f"of a multi-disc album): {path}"
-                )
+    track_width = track_pad_width(number for _p, _a, _z, _t, number in opened)
 
-            if changed:
-                try:
-                    audio.save()
-                except Exception as e:
-                    errors.append(f"{path}: failed to save ({e})")
+    for path, audio, in_disc_zone, disc_target, number in opened:
+        changed = _stage_soloists_normalization(audio)
+        if in_disc_zone:
+            if _stage_disc_number(audio, disc_target):
+                changed = True
+        else:
+            logger.warning(
+                f"DiscNumber left as-is (FLAC not inside a Disc folder "
+                f"of a multi-disc album): {path}"
+            )
+
+        padded_track = None if number is None else str(number).zfill(track_width)
+        if _stage_track_number(audio, padded_track):
+            changed = True
+
+        if changed:
+            try:
+                audio.save()
+            except Exception as e:
+                errors.append(f"{path}: failed to save ({e})")
+                continue
+
+        if padded_track is not None:
+            rename_error = _rename_track_file(path, padded_track)
+            if rename_error:
+                errors.append(rename_error)
 
     return track_tags, errors
 
 
 def standardize_album(album_path):
     """
-    Standardize one album in a single pass over its FLAC files:
+    Standardize one album with a single open per FLAC file:
 
-      1. open each FLAC once: read naming tags, normalize the Soloists and
-         DiscNumber tags in place
+      1. open each FLAC once: read naming tags, normalize the Soloists,
+         DiscNumber and TrackNumber tags in place, and rename each track
+         file so its leading number matches the padded TrackNumber tag
       2. rename CUE/LOG files to match the Album tag
       3. rename disc folders to "Disc NN"
       4. rename the album folder to "[YYYY] Album (performance info)"
@@ -1246,13 +1310,15 @@ def _apply_renames_in_parent(parent, renames):
     return errors
 
 
-def _same_fs_object(path_a, path_b):
+def same_fs_object(path_a, path_b):
     """
     True when both paths resolve to the same file on disk.
 
     Used to tell a real name collision apart from a rename that only
     changes case: on a case-insensitive share os.path.exists(dest) is
-    already true because dest resolves back to src itself.
+    already true because dest resolves back to src itself. Shared with
+    standardize_popular.py's genre-move/grouping-rename apply logic, which
+    needs the same case-only-collision handling.
     """
     try:
         return os.path.samefile(path_a, path_b)
@@ -1260,7 +1326,7 @@ def _same_fs_object(path_a, path_b):
         return False
 
 
-def _rename_case_only(src, dest):
+def rename_case_only(src, dest):
     """
     Rename src -> dest when the two names differ only by case (or another
     form the share folds together), so dest already appears to exist
@@ -1305,9 +1371,9 @@ def _apply_one_rename(row, source_exists):
     if filenames_match(row['original_name'], row['new_name']):
         return []
     if os.path.exists(dest):
-        if not _same_fs_object(src, dest):
+        if not same_fs_object(src, dest):
             return [f"destination already exists: {dest}"]
-        return _rename_case_only(src, dest)
+        return rename_case_only(src, dest)
     try:
         os.rename(src, dest)
     except OSError as e:
@@ -1441,8 +1507,11 @@ def apply_plan_live_for_albums(album_paths):
 
 def run(args):
     """
-    Plan or apply disc/album folder renames, or apply retag mapping CSVs.
+    Plan or apply disc/album folder renames, or apply retag mapping CSVs
+    (--library-type classical); or check/apply genre-folder and
+    Grouping-folder placement (--library-type popular).
 
+    Classical:
     Dry-run with --dir writes a rename CSV (disc, album, and CUE/LOG file
     rows) plus unique original_*/new_* lists.
     --file-list with rename columns applies renames (CUE/LOG files, then
@@ -1450,12 +1519,40 @@ def run(args):
     --file-list with retag columns requires --dir and remaps FLAC tags.
     Afterward, any album with at least one retagged file is rescanned and
     standardized the same as a --dir-only run.
-    Live run with --dir alone standardizes every album in a single pass
-    over its FLAC files: normalizes the Soloists tag order, pads the
-    DiscNumber tag to the "Disc NN" width on multi-disc albums (strips it
-    on single-disc albums), renames CUE/LOG files to match the Album tag,
-    and renames disc and album folders.
+    Live run with --dir alone standardizes every album with a single open
+    per FLAC file: normalizes the Soloists tag order, pads the DiscNumber
+    tag to the "Disc NN" width on multi-disc albums (strips it on
+    single-disc albums), pads the TrackNumber tag to the album's widest
+    track number and renames each track file to match, renames CUE/LOG
+    files to match the Album tag, and renames disc and album folders.
+
+    Popular: there is no live mode -- every change goes through --dry-run
+    then --file-list, so the GENRE tag classification is always reviewed
+    before anything moves.
+    --dry-run walks the tree and writes one combined report: structural
+    genre-folder rows, one row per album reconciling its GENRE tag against
+    its Super-Genre/Genre folder location, and one row per Grouping folder
+    not in popular.groupings; see standardize_popular.run_dry_run.
+    --file-list applies every 'planned' row: album (genre) moves first,
+    then Grouping-folder renames; see standardize_popular.run_apply. A
+    Grouping-folder row's new_grouping is filled in by hand -- there is no
+    automatic target for it, unlike a genre move.
     """
+    if getattr(args, 'library_type', 'classical') == 'popular':
+        # Deferred import: standardize_popular imports helpers from this
+        # module, so importing it at module load time would be circular.
+        from standardize_popular import run_apply, run_dry_run
+        if args.dry_run:
+            run_dry_run(args)
+            return
+        if args.file_list:
+            run_apply(args)
+            return
+        raise ValueError(
+            "standardize --library-type popular requires --dry-run or "
+            "--file-list; there is no live mode."
+        )
+
     dry_run = args.dry_run
     file_list = getattr(args, 'file_list', None)
     output_file = args.output_file

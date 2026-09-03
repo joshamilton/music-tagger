@@ -10,6 +10,7 @@
 import argparse
 import os
 import logging
+import re
 import sys
 import subprocess
 import tempfile
@@ -150,6 +151,95 @@ def normalize_nfc(value):
     if isinstance(value, str):
         return unicodedata.normalize('NFC', value)
     return value
+
+################################################################################
+### Album layout and disc/track number helpers
+################################################################################
+
+DISC_LIKE_PATTERN = re.compile(r'^(?:CD|Disc|Disk)\s*(\d+)\b.*', re.IGNORECASE)
+
+def parse_disc_number(folder_name):
+    """
+    Extract the disc number from a disc-like folder name.
+
+    Args:
+        folder_name (str): Immediate child folder name.
+
+    Returns:
+        int or None: Disc number if the name matches DISC_LIKE_PATTERN, else None.
+    """
+    match = DISC_LIKE_PATTERN.match(folder_name)
+    if match:
+        return int(match.group(1))
+    return None
+
+def album_folder_for_file(file_path):
+    """
+    Album folder that holds a track file: its parent directory, or the
+    grandparent when the parent is a "Disc N" folder.
+
+    Args:
+        file_path (str): Path to a track file.
+
+    Returns:
+        str: Path to the album folder.
+    """
+    parent = os.path.dirname(file_path)
+    if parse_disc_number(os.path.basename(parent)) is not None:
+        return os.path.dirname(parent)
+    return parent
+
+def parse_track_number(value):
+    """
+    Parse a track-number value to an int, or None when it cannot be parsed.
+
+    Accepts a bare number ("7", "07") or a "number/total" form ("7/12"),
+    with surrounding whitespace. Returns None for empty, missing, or
+    non-numeric values (including the pandas NaN an empty spreadsheet cell
+    becomes).
+
+    Args:
+        value: Track-number value (str, int, float, or None).
+
+    Returns:
+        int or None: The track number, or None if not parseable.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    text = text.split('/', 1)[0].strip()
+    if text.isdigit():
+        return int(text)
+    # A spreadsheet column with any blank cell is read as float, so a plain
+    # track number can arrive as "3.0".
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    if number.is_integer() and number >= 0:
+        return int(number)
+    return None
+
+def track_pad_width(track_numbers):
+    """
+    Zero-pad width for a set of track numbers: len(str(highest number)),
+    minimum 1. Mirrors the disc-number padding used for "Disc NN" folders,
+    so every track in an album is padded to the album's widest track number.
+
+    Args:
+        track_numbers: Iterable of parsed track numbers; None entries and
+            non-int values are ignored.
+
+    Returns:
+        int: Number of digits to pad track numbers to (1 when the iterable
+            has no usable numbers).
+    """
+    numbers = [n for n in track_numbers if isinstance(n, int) and not isinstance(n, bool)]
+    if not numbers:
+        return 1
+    return len(str(max(numbers)))
 
 MISSING_CHECKSUM_MD5 = '0' * 32
 

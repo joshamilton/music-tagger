@@ -14,8 +14,9 @@ import unicodedata
 import pytest
 
 from src.utils import (
-    filenames_match, get_audio_md5, get_repo_root, is_missing_checksum,
-    normalize_nfc, repair_missing_checksum, setup_logging, walk_with_progress,
+    album_folder_for_file, filenames_match, get_audio_md5, get_repo_root,
+    is_missing_checksum, normalize_nfc, parse_disc_number, parse_track_number,
+    repair_missing_checksum, setup_logging, track_pad_width, walk_with_progress,
 )
 
 from tests.conftest import FakeAudio, FakeCompletedProcess, make_flac_side_effect, mock_sox_failure, mock_sox_success
@@ -62,6 +63,47 @@ def test_normalize_nfc_normalizes_string():
 
 def test_normalize_nfc_passes_through_non_string():
     assert normalize_nfc(None) is None
+
+################################################################################
+### parse_disc_number / album_folder_for_file
+################################################################################
+
+def test_parse_disc_number_variants():
+    assert parse_disc_number("Disc 1") == 1
+    assert parse_disc_number("CD 10") == 10
+    assert parse_disc_number("Disk 03") == 3
+    assert parse_disc_number("Disc 1 - Bonus") == 1
+    assert parse_disc_number("CD01") == 1
+    assert parse_disc_number("Scans") is None
+
+def test_album_folder_for_file_direct_and_via_disc():
+    assert album_folder_for_file("/lib/Composer/Album/track.flac") == "/lib/Composer/Album"
+    assert album_folder_for_file("/lib/Composer/Album/Disc 1/track.flac") == "/lib/Composer/Album"
+
+################################################################################
+### parse_track_number / track_pad_width
+################################################################################
+
+def test_parse_track_number_variants():
+    assert parse_track_number("7") == 7
+    assert parse_track_number("07") == 7
+    assert parse_track_number("  7 ") == 7
+    assert parse_track_number("7/12") == 7
+    assert parse_track_number(7) == 7
+    assert parse_track_number(7.0) == 7
+    assert parse_track_number("7.0") == 7
+    assert parse_track_number("") is None
+    assert parse_track_number(None) is None
+    assert parse_track_number("A1") is None
+    assert parse_track_number(float("nan")) is None
+
+def test_track_pad_width():
+    assert track_pad_width([1, 2, 9]) == 1
+    assert track_pad_width([1, 10]) == 2
+    assert track_pad_width([1, 2, 100]) == 3
+    assert track_pad_width([3, None, 5]) == 1
+    assert track_pad_width([]) == 1
+    assert track_pad_width([None, None]) == 1
 
 ################################################################################
 ### repair_missing_checksum

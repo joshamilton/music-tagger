@@ -14,9 +14,19 @@ import re
 import mutagen
 import mutagen.flac
 import mutagen.easyid3
+from collections import defaultdict
 from tqdm import tqdm  # For better progress tracking
 
-from utils import filenames_match, get_audio_md5, is_missing_checksum, normalize_nfc, repair_missing_checksum
+from utils import (
+    album_folder_for_file,
+    filenames_match,
+    get_audio_md5,
+    is_missing_checksum,
+    normalize_nfc,
+    parse_track_number,
+    repair_missing_checksum,
+    track_pad_width,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +132,19 @@ def update_tags(tags_df):
     total_files = len(tags_df)
     logger.info(f"Updating {total_files} files...")
 
+    # Zero-pad width for each album's track numbers: len(str(highest track
+    # number)), counting every disc so all discs share one width. Every
+    # track in the album is padded to this width, the same way disc folders
+    # are padded to "Disc NN".
+    album_track_numbers = defaultdict(list)
+    for path in tags_df.index:
+        album_track_numbers[album_folder_for_file(path)].append(
+            parse_track_number(tags_df.loc[path].get('TrackNumber', ''))
+        )
+    album_track_width = {
+        album: track_pad_width(numbers) for album, numbers in album_track_numbers.items()
+    }
+
     for file_path in tqdm(tags_df.index, total=total_files, desc="Writing tags"):
 
         # Repair a missing audio checksum before any tags are written, so a
@@ -171,6 +194,25 @@ def update_tags(tags_df):
                     value = normalize_nfc(value)
                     audio_file[tag] = value
 
+            # Zero-pad the track number to the album's widest track number,
+            # so the TrackNumber tag and the filename match and every track
+            # in the album has the same width. A missing or unparseable
+            # value is left as the loop above wrote it (with a warning).
+            raw_track_number = row.get('TrackNumber', '')
+            parsed_track_number = parse_track_number(raw_track_number)
+            width = album_track_width.get(album_folder_for_file(file_path), 1)
+            if parsed_track_number is not None:
+                track_number = str(parsed_track_number).zfill(width)
+                audio_file['TrackNumber'] = track_number
+            else:
+                fallback = '' if pd.isna(raw_track_number) else str(raw_track_number)
+                track_number = fallback.zfill(width)
+                if fallback.strip():
+                    logger.warning(
+                        f"{file_path}: could not parse TrackNumber {raw_track_number!r}; "
+                        f"tag and filename left as given"
+                    )
+
             # Create Title tag from its component fields
             title = build_title(
                 work=row.get('Work', ''),
@@ -190,9 +232,7 @@ def update_tags(tags_df):
             # Update tracking
             successful_paths.append(file_path)
 
-            # Rename the track
-            track_number = row.get('TrackNumber', '')
-            track_number = track_number.zfill(2)  # Pad the track number to two digits
+            # Rename the track (track_number was zero-padded above)
             new_file_name = build_safe_filename(track_number, title)
             current_file_name = os.path.basename(file_path)
             if not filenames_match(new_file_name, current_file_name):

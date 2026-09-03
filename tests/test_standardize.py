@@ -17,9 +17,10 @@ import pytest
 from src.standardize import (
     CSV_FIELDNAMES,
     _collect_and_normalize_album,
-    _rename_case_only,
+    _rename_track_file,
     _stage_disc_number,
     _stage_soloists_normalization,
+    _stage_track_number,
     add_track_tags_to_uniques,
     album_folder_for_file,
     analyze_album,
@@ -49,6 +50,7 @@ from src.standardize import (
     planned_renames_from_dir,
     read_rename_list,
     remap_soloists_field,
+    rename_case_only,
     resolve_album_title,
     run,
     sanitize_component,
@@ -488,7 +490,7 @@ def test_apply_file_rename_case_only_change(tmp_path):
 
 
 def test_rename_case_only_aborts_on_real_collision(tmp_path):
-    # _rename_case_only is only entered once the caller believes dest
+    # rename_case_only is only entered once the caller believes dest
     # resolves to src. If that was wrong and dest is a separate file, the
     # move-aside re-check must catch it and put src back.
     src = tmp_path / "a.cue"
@@ -496,7 +498,7 @@ def test_rename_case_only_aborts_on_real_collision(tmp_path):
     dest = tmp_path / "b.cue"
     dest.write_text("b")
 
-    errors = _rename_case_only(str(src), str(dest))
+    errors = rename_case_only(str(src), str(dest))
 
     assert errors == ["destination already exists: " + str(dest)]
     assert src.read_text() == "a"
@@ -1214,8 +1216,121 @@ def test_stage_soloists_normalization_noop_when_absent():
     assert _stage_soloists_normalization(FakeAudio({'Album': ['X']})) is False
 
 ################################################################################
+### _stage_track_number / _rename_track_file
+################################################################################
+
+def test_stage_track_number_pads():
+    audio = FakeAudio({'TrackNumber': ['7']})
+    assert _stage_track_number(audio, '07') is True
+    assert audio.tags['TrackNumber'] == ['07']
+
+
+def test_stage_track_number_noop_when_already_correct():
+    audio = FakeAudio({'TrackNumber': ['07']})
+    assert _stage_track_number(audio, '07') is False
+
+
+def test_stage_track_number_noop_when_target_none():
+    audio = FakeAudio({'TrackNumber': ['7']})
+    assert _stage_track_number(audio, None) is False
+    assert audio.tags['TrackNumber'] == ['7']
+
+
+def test_rename_track_file_pads_prefix(tmp_path):
+    track = tmp_path / "7 - Song.flac"
+    track.write_text("dummy")
+    assert _rename_track_file(str(track), '007') is None
+    assert (tmp_path / "007 - Song.flac").is_file()
+    assert not track.exists()
+
+
+def test_rename_track_file_noop_when_already_padded(tmp_path):
+    track = tmp_path / "007 - Song.flac"
+    track.write_text("dummy")
+    assert _rename_track_file(str(track), '007') is None
+    assert track.is_file()
+
+
+def test_rename_track_file_left_alone_when_no_number_prefix(tmp_path):
+    track = tmp_path / "Song.flac"
+    track.write_text("dummy")
+    assert _rename_track_file(str(track), '007') is None
+    assert track.is_file()
+
+
+def test_rename_track_file_reports_when_target_exists(tmp_path):
+    (tmp_path / "07 - Song.flac").write_text("dummy")
+    clash = tmp_path / "7 - Song.flac"
+    clash.write_text("dummy")
+    error = _rename_track_file(str(clash), '07')
+    assert error is not None
+    assert "already exists" in error
+
+################################################################################
 ### _collect_and_normalize_album
 ################################################################################
+
+def make_disc_with_numbered_flac(parent, name, filename):
+    """Create a disc-like folder containing one dummy .flac file with a given name."""
+    disc_path = parent / name
+    disc_path.mkdir()
+    (disc_path / filename).write_text("dummy")
+    return disc_path
+
+
+def test_collect_and_normalize_album_pads_track_number_across_discs(tmp_path, mocker):
+    # Disc 1's highest track is 12; Disc 2 only has track 1. Both discs pad
+    # to the album-wide width of 2, so Disc 2 track 1 becomes "01".
+    album = tmp_path / "Album"
+    album.mkdir()
+    d1 = make_disc_with_numbered_flac(album, "Disc 1", "12 - A.flac")
+    d2 = make_disc_with_numbered_flac(album, "Disc 2", "1 - B.flac")
+    audios = {
+        str(d1 / "12 - A.flac"): FakeAudio({'DiscNumber': ['1'], 'TrackNumber': ['12']}),
+        str(d2 / "1 - B.flac"): FakeAudio({'DiscNumber': ['2'], 'TrackNumber': ['1']}),
+    }
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
+
+    _track_tags, errors = _collect_and_normalize_album(str(album))
+
+    assert errors == []
+    assert audios[str(d1 / "12 - A.flac")].tags['TrackNumber'] == ['12']
+    assert audios[str(d2 / "1 - B.flac")].tags['TrackNumber'] == ['01']
+    assert (d1 / "12 - A.flac").is_file()
+    assert (d2 / "01 - B.flac").is_file()
+
+
+def test_collect_and_normalize_album_pads_track_number_width_three(tmp_path, mocker):
+    album = tmp_path / "Album"
+    album.mkdir()
+    (album / "1 - A.flac").write_text("dummy")
+    (album / "100 - B.flac").write_text("dummy")
+    audios = {
+        str(album / "1 - A.flac"): FakeAudio({'Album': ['X'], 'TrackNumber': ['1']}),
+        str(album / "100 - B.flac"): FakeAudio({'Album': ['X'], 'TrackNumber': ['100']}),
+    }
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
+
+    _track_tags, errors = _collect_and_normalize_album(str(album))
+
+    assert errors == []
+    assert audios[str(album / "1 - A.flac")].tags['TrackNumber'] == ['001']
+    assert (album / "001 - A.flac").is_file()
+    assert (album / "100 - B.flac").is_file()
+
+
+def test_collect_and_normalize_album_leaves_unparseable_track_number(tmp_path, mocker):
+    album = tmp_path / "Album"
+    album.mkdir()
+    (album / "A1 - Intro.flac").write_text("dummy")
+    audio = FakeAudio({'Album': ['X'], 'TrackNumber': ['A1']})
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audio)
+
+    _track_tags, errors = _collect_and_normalize_album(str(album))
+
+    assert errors == []
+    assert audio.tags['TrackNumber'] == ['A1']
+    assert (album / "A1 - Intro.flac").is_file()
 
 def test_collect_and_normalize_album_multi_disc_pads(tmp_path, mocker):
     album = tmp_path / "Album"
@@ -1356,6 +1471,31 @@ def test_standardize_album_renames_cue_and_strips_disc(tmp_path, mocker):
     assert (album / "Quartets.log").is_file()
     assert not (album / "CDImage.cue").exists()
     assert 'DiscNumber' not in audio.tags
+
+
+def test_standardize_album_pads_track_number_and_renames_file(tmp_path, mocker):
+    album = tmp_path / "Composer" / "[2001] Piano Sonatas (Brendel)"
+    album.mkdir(parents=True)
+    (album / "3 - Sonata.flac").write_text("dummy")
+    (album / "10 - Sonata.flac").write_text("dummy")
+    audios = {
+        str(album / "3 - Sonata.flac"): FakeAudio({
+            'Album': ['Piano Sonatas'], 'Year Recorded': ['2001'], 'TrackNumber': ['3'],
+        }),
+        str(album / "10 - Sonata.flac"): FakeAudio({
+            'Album': ['Piano Sonatas'], 'Year Recorded': ['2001'], 'TrackNumber': ['10'],
+        }),
+    }
+    flac_mock = mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
+
+    errors = standardize_album(str(album))
+
+    assert errors == []
+    assert flac_mock.call_count == 2  # still one open per FLAC
+    assert audios[str(album / "3 - Sonata.flac")].tags['TrackNumber'] == ['03']
+    assert (album / "03 - Sonata.flac").is_file()
+    assert (album / "10 - Sonata.flac").is_file()
+    assert not (album / "3 - Sonata.flac").exists()
 
 
 def test_standardize_album_renames_album_folder(tmp_path, mocker):

@@ -38,7 +38,8 @@ def test_main_writes_log_file_at_explicit_log_file_path(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         'sys.argv',
-        ['tagger.py', 'cleanup', '--dir', str(music_dir), '--log-file', str(log_file)],
+        ['tagger.py', 'cleanup', '--library-type', 'classical',
+         '--dir', str(music_dir), '--log-file', str(log_file)],
     )
 
     main()
@@ -162,3 +163,67 @@ def test_validate_inputs_catalog_mode_invalid_db(setup_directories_and_files):
                       prune=False)
     with pytest.raises(ValueError, match="Invalid or missing path for the catalog database."):
         validate_inputs(args)
+
+################################################################################
+### --library-type
+################################################################################
+
+@pytest.mark.parametrize('command', ['read', 'write'])
+def test_validate_inputs_rejects_popular_for_classical_only_commands(command, setup_directories_and_files):
+    valid_dir, input_excel, output_excel = setup_directories_and_files
+    args = Namespace(command=command, library_type='popular',
+                     dir=str(valid_dir), excel_in=str(input_excel), excel_out=str(output_excel),
+                     file_list=None, dry_run=False, output_file=None)
+    with pytest.raises(ValueError, match=f"The '{command}' command supports only --library-type classical."):
+        validate_inputs(args)
+
+@pytest.mark.parametrize('command', ['read', 'write', 'standardize'])
+def test_validate_inputs_allows_classical_for_classical_only_commands(command, setup_directories_and_files):
+    valid_dir, input_excel, output_excel = setup_directories_and_files
+    args = Namespace(command=command, library_type='classical',
+                     dir=str(valid_dir), excel_in=str(input_excel), excel_out=str(output_excel),
+                     file_list=None, dry_run=False, output_file=None)
+    validate_inputs(args)
+
+def test_validate_inputs_allows_popular_for_catalog(setup_directories_and_files):
+    valid_dir, _, output_excel = setup_directories_and_files
+    args = Namespace(command='catalog', library_type='popular', dir=str(valid_dir),
+                     db=str(output_excel.parent / "catalog.db"), prune=False)
+    validate_inputs(args)
+
+def test_validate_inputs_standardize_popular_requires_dry_run_or_file_list(setup_directories_and_files):
+    valid_dir, _, _ = setup_directories_and_files
+    args = Namespace(command='standardize', library_type='popular',
+                     dir=str(valid_dir), file_list=None, dry_run=False, output_file=None)
+    with pytest.raises(ValueError, match="requires --dry-run or --file-list"):
+        validate_inputs(args)
+
+def test_validate_inputs_standardize_popular_dry_run_valid(setup_directories_and_files):
+    valid_dir, _, output_excel = setup_directories_and_files
+    output_file = output_excel.parent / "report.csv"
+    args = Namespace(command='standardize', library_type='popular',
+                     dir=str(valid_dir), file_list=None, dry_run=True, output_file=str(output_file))
+    validate_inputs(args)
+
+def test_validate_inputs_standardize_popular_file_list_valid(setup_directories_and_files):
+    valid_dir, _, output_excel = setup_directories_and_files
+    file_list = output_excel.parent / "report.csv"
+    file_list.write_text("type,path,status\n")
+    args = Namespace(command='standardize', library_type='popular',
+                     dir=str(valid_dir), file_list=str(file_list), dry_run=False, output_file=None)
+    validate_inputs(args)
+
+def test_validate_inputs_standardize_classical_unaffected_by_popular_rule(setup_directories_and_files):
+    # Classical's bare --dir live mode (no --dry-run, no --file-list) must
+    # still be allowed -- the "no live mode" rule is popular-only.
+    valid_dir, _, _ = setup_directories_and_files
+    args = Namespace(command='standardize', library_type='classical',
+                     dir=str(valid_dir), file_list=None, dry_run=False, output_file=None)
+    validate_inputs(args)
+
+def test_main_requires_library_type(tmp_path, monkeypatch):
+    music_dir = tmp_path / "music"
+    music_dir.mkdir()
+    monkeypatch.setattr('sys.argv', ['tagger.py', 'cleanup', '--dir', str(music_dir)])
+    with pytest.raises(SystemExit):
+        main()

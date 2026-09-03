@@ -40,6 +40,7 @@ from src.utils import MISSING_CHECKSUM_MD5
 from tests.conftest import (
     FakeAudio,
     FakeCompletedProcess,
+    POPULAR_SAMPLE_TAGS,
     SAMPLE_TAGS,
     make_flac_side_effect,
     mock_sox_failure,
@@ -715,6 +716,131 @@ def test_run_removes_stale_missing_checksum_report_when_none_remain(tmp_path, mo
     assert not report_path.exists()
 
 
+################################################################################
+### --library-type popular
+################################################################################
+
+def test_run_popular_writes_tracks_and_unique_tabs(tmp_path, mocker):
+    track = tmp_path / "01 - Track.flac"
+    track.write_text("dummy")
+    mocker.patch('src.catalog.FLAC', return_value=FakeAudio(dict(POPULAR_SAMPLE_TAGS), md5_signature=1))
+    db_path = tmp_path / "popular.db"
+
+    run(Namespace(dir=str(tmp_path), db=str(db_path), prune=False, library_type='popular'))
+
+    conn = sqlite3.connect(str(db_path))
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(tracks)")]
+    row = conn.execute("SELECT artist, album_artist, album, date, genre, track_number FROM tracks").fetchone()
+    meta = conn.execute("SELECT value FROM meta WHERE key = 'library_type'").fetchone()
+    conn.close()
+
+    assert columns == [
+        'audio_md5', 'path', 'last_seen', 'artist', 'album_artist', 'album',
+        'title', 'date', 'genre', 'track_number', 'disc_number',
+    ]
+    assert row == ('Cropper, Steve', 'Cropper, Steve and Felix Cavaliere',
+                   'Nudge It Up a Notch', '2008', 'Soul', '1')
+    assert meta == ('popular',)
+
+    # popular now matches classical: a full per-track Tracks tab plus summary tabs
+    xlsx_path = tmp_path / "popular.xlsx"
+    assert pd.ExcelFile(xlsx_path).sheet_names == [
+        'Tracks', 'Unique Genres', 'Unique Artists', 'Unique Dates',
+        'Unique Albums', 'Unique Titles',
+    ]
+    tracks_df = pd.read_excel(xlsx_path, sheet_name='Tracks', dtype=str)
+    assert list(tracks_df.columns) == [
+        'Audio MD5', 'Path', 'Last Seen', 'Artist', 'Album Artist', 'Album',
+        'Title', 'Date', 'Genre', 'Track Number', 'Disc Number',
+    ]
+    assert tracks_df.iloc[0]['Album'] == 'Nudge It Up a Notch'
+
+    genres_df = pd.read_excel(xlsx_path, sheet_name='Unique Genres', dtype=str)
+    assert list(genres_df.columns) == ['Genre']
+    assert list(genres_df['Genre']) == ['Soul']
+    assert list(pd.read_excel(xlsx_path, sheet_name='Unique Dates', dtype=str)['Date']) == ['2008']
+    assert list(pd.read_excel(xlsx_path, sheet_name='Unique Albums', dtype=str)['Album']) == ['Nudge It Up a Notch']
+    assert list(pd.read_excel(xlsx_path, sheet_name='Unique Titles', dtype=str)['Title']) == ['One of Those Days']
+
+
+def test_run_popular_unique_artists_pools_artist_and_album_artist(tmp_path, mocker):
+    duo_tags = {
+        **POPULAR_SAMPLE_TAGS,
+        'ARTIST': ['Cropper, Steve', 'Cavaliere, Felix'],
+        'ALBUMARTIST': ['Cropper, Steve and Felix Cavaliere'],
+        'GENRE': ['Soul'],
+    }
+    solo_tags = {
+        **POPULAR_SAMPLE_TAGS,
+        'ARTIST': ['Cropper, Steve'],
+        'ALBUMARTIST': ['Cropper, Steve'],
+        'GENRE': ['Blues'],
+    }
+    (tmp_path / '01 - Duo.flac').write_text("dummy")
+    (tmp_path / '02 - Solo.flac').write_text("dummy")
+    audios = {
+        str(tmp_path / '01 - Duo.flac'): FakeAudio(duo_tags, md5_signature=1),
+        str(tmp_path / '02 - Solo.flac'): FakeAudio(solo_tags, md5_signature=2),
+    }
+    mocker.patch('src.catalog.FLAC', side_effect=lambda p: audios[p])
+    db_path = tmp_path / "popular.db"
+
+    run(Namespace(dir=str(tmp_path), db=str(db_path), prune=False, library_type='popular'))
+
+    # DB keeps the whole '; '-joined artist list on the duo track
+    conn = sqlite3.connect(str(db_path))
+    stored = sorted(r[0] for r in conn.execute("SELECT artist FROM tracks"))
+    conn.close()
+    assert stored == ['Cropper, Steve', 'Cropper, Steve; Cavaliere, Felix']
+
+    # Unique Artists is one column: every distinct name from ARTIST (split on
+    # ';') or ALBUMARTIST, deduped and sorted case-insensitively.
+    artists_df = pd.read_excel(tmp_path / "popular.xlsx", sheet_name='Unique Artists', dtype=str)
+    assert list(artists_df.columns) == ['Artist']
+    assert list(artists_df['Artist']) == [
+        'Cavaliere, Felix', 'Cropper, Steve', 'Cropper, Steve and Felix Cavaliere',
+    ]
+
+    genres_df = pd.read_excel(tmp_path / "popular.xlsx", sheet_name='Unique Genres', dtype=str)
+    assert list(genres_df['Genre']) == ['Blues', 'Soul']
+
+
+def test_run_popular_unique_tabs_render_missing_tag_as_none(tmp_path, mocker):
+    tagged = {**POPULAR_SAMPLE_TAGS, 'GENRE': ['Soul']}
+    untagged = {key: [''] for key in POPULAR_SAMPLE_TAGS}   # a file with no tags at all
+    (tmp_path / '01 - Tagged.flac').write_text("dummy")
+    (tmp_path / '02 - Untagged.flac').write_text("dummy")
+    audios = {
+        str(tmp_path / '01 - Tagged.flac'): FakeAudio(tagged, md5_signature=1),
+        str(tmp_path / '02 - Untagged.flac'): FakeAudio(untagged, md5_signature=2),
+    }
+    mocker.patch('src.catalog.FLAC', side_effect=lambda p: audios[p])
+    db_path = tmp_path / "popular.db"
+
+    run(Namespace(dir=str(tmp_path), db=str(db_path), prune=False, library_type='popular'))
+
+    xlsx_path = tmp_path / "popular.xlsx"
+    # single-field list: the untagged file shows as '(none)', sorted first
+    genres_df = pd.read_excel(xlsx_path, sheet_name='Unique Genres', dtype=str)
+    assert list(genres_df['Genre']) == ['(none)', 'Soul']
+    # combine tab: a track with neither ARTIST nor ALBUMARTIST also shows '(none)'
+    artists_df = pd.read_excel(xlsx_path, sheet_name='Unique Artists', dtype=str)
+    assert artists_df['Artist'].iloc[0] == '(none)'
+
+
+def test_run_rejects_mismatched_library_type_for_existing_db(tmp_path, mocker):
+    track = tmp_path / "01 - Track.flac"
+    track.write_text("dummy")
+    db_path = tmp_path / "catalog.db"
+
+    mocker.patch('src.catalog.FLAC', return_value=FakeAudio(dict(SAMPLE_TAGS), md5_signature=1))
+    run(Namespace(dir=str(tmp_path), db=str(db_path), prune=False, library_type='classical'))
+
+    mocker.patch('src.catalog.FLAC', return_value=FakeAudio(dict(POPULAR_SAMPLE_TAGS), md5_signature=1))
+    with pytest.raises(ValueError, match="different --library-type|built for --library-type classical"):
+        run(Namespace(dir=str(tmp_path), db=str(db_path), prune=False, library_type='popular'))
+
+
 def test_run_removes_stale_duplicate_report_when_none_remain(tmp_path, mocker):
     track = tmp_path / "01 - Track.flac"
     track.write_text("dummy")
@@ -727,3 +853,16 @@ def test_run_removes_stale_duplicate_report_when_none_remain(tmp_path, mocker):
     run(Namespace(dir=str(tmp_path), db=str(db_path), prune=False))
 
     assert not report_path.exists()
+
+################################################################################
+### classical vs popular tab sets
+################################################################################
+
+def test_run_classical_writes_tracks_and_unique_works(tmp_path, mocker):
+    (tmp_path / "01 - Track.flac").write_text("dummy")
+    mocker.patch('src.catalog.FLAC', return_value=FakeAudio(dict(SAMPLE_TAGS), md5_signature=1))
+    db_path = tmp_path / "classical.db"
+
+    run(Namespace(dir=str(tmp_path), db=str(db_path), prune=False, library_type='classical'))
+
+    assert pd.ExcelFile(tmp_path / "classical.xlsx").sheet_names == ['Tracks', 'Unique Works']

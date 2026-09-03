@@ -3,7 +3,8 @@
 ### Copyright (c) 2025, Joshua J Hamilton
 ### This utility program finds and removes files that are not flac, cue, log or
 ### pdf. In addition, it renames files with uppercase extensions to lowercase,
-### and strips any FLAC tag that is not in the canonical Tag Fields list.
+### and strips any FLAC tag not allowed for the given --library-type (the
+### allowed tag lists live in config/library-schema.yml).
 ### The script can be run in dry-run mode to generate a report without making
 ### any changes to the filesystem.
 ################################################################################
@@ -16,10 +17,10 @@ import logging
 import os
 from collections import defaultdict
 
-from mutagen.flac import FLAC
+from mutagen.flac import FLAC, Padding
 from tqdm import tqdm
 
-from read import ALLOWED_TAGS
+from schema import get_schema
 from utils import find_flac_files, walk_with_progress
 
 logger = logging.getLogger(__name__)
@@ -97,10 +98,17 @@ def generate_report(files_to_rename, files_to_delete, busy_files_rename, busy_fi
         for file in busy_files_delete:
             busy_file.write(f"{file}\n")
 
-def find_disallowed_tags(directory):
-    """Scan FLAC tags under directory; list every tag key not in ALLOWED_TAGS."""
+def find_disallowed_tags(directory, schema):
+    """
+    Scan FLAC tags under directory; list every tag key not in schema.allowed_tags.
+
+    Args:
+        directory (str): Directory to scan for FLAC files.
+        schema (LibrarySchema): Schema for this run's --library-type; its
+            allowed_tags list is the keep-list.
+    """
     logger.info('Scanning FLAC tags for disallowed fields...')
-    allowed_lower = {name.lower() for name in ALLOWED_TAGS}
+    allowed_lower = {name.lower() for name in schema.allowed_tags}
     actions = []
     errors = []
     flac_paths = find_flac_files(directory)
@@ -152,6 +160,54 @@ def apply_tag_actions(actions):
             errors.append(f"{path}: failed to save ({e})")
     return errors
 
+def find_missing_padding(directory):
+    """
+    Scan FLAC files under directory; list every one with no PADDING block.
+
+    A file with no padding block forces mutagen to rewrite the entire audio
+    stream on its next tag save, since there's no reserved space to grow the
+    metadata into. Re-saving such a file (with no other change) makes
+    mutagen add its own default padding block, so later saves stay cheap.
+
+    Args:
+        directory (str): Directory to scan for FLAC files.
+
+    Returns:
+        tuple: (paths, errors) -- paths missing a padding block, and a list
+            of "path: reason" strings for files that could not be opened.
+    """
+    logger.info('Scanning FLAC files for a missing padding block...')
+    paths = []
+    errors = []
+    flac_paths = find_flac_files(directory)
+    for path in tqdm(flac_paths, desc="Scanning for missing padding"):
+        try:
+            audio = FLAC(path)
+        except Exception as e:
+            errors.append(f"{path}: failed to open ({e})")
+            continue
+        if not any(isinstance(block, Padding) for block in audio.metadata_blocks):
+            paths.append(path)
+    return paths, errors
+
+def write_padding_report(paths, output_dir):
+    with open(os.path.join(output_dir, "padding.csv"), "w", newline='', encoding='utf-8-sig') as csvfile:
+        writer = csv.writer(csvfile)
+        writer.writerow(['path'])
+        for path in paths:
+            writer.writerow([path])
+
+def apply_padding_repair(paths):
+    """Re-save each file with no other change, so mutagen adds a padding block."""
+    errors = []
+    for path in tqdm(paths, desc="Adding padding"):
+        try:
+            audio = FLAC(path)
+            audio.save()
+        except Exception as e:
+            errors.append(f"{path}: failed to save ({e})")
+    return errors
+
 ################################################################################
 ### Define run function
 ################################################################################
@@ -159,11 +215,14 @@ def apply_tag_actions(actions):
 def run(args):
     """
     Run cleanup: rename uppercase extensions, delete non-music files, and
-    strip any FLAC tag not in read.ALLOWED_TAGS.
+    strip any FLAC tag not allowed for this library type (see
+    config/library-schema.yml).
 
     Args:
-        args (argparse.Namespace): Parsed arguments with dir and dry_run.
+        args (argparse.Namespace): Parsed arguments with dir, dry_run, and
+            library_type.
     """
+    schema = get_schema(args.library_type)
     files_to_rename, files_to_delete = get_files_to_process(args.dir)
 
     if args.dry_run:
@@ -175,7 +234,7 @@ def run(args):
         generate_report(files_to_rename, files_to_delete, busy_files_rename, busy_files_delete, args.dir)
         logger.info(f"Operation complete. {len(files_to_rename)} files renamed, {len(files_to_delete)} files deleted, and {len(busy_files_rename) + len(busy_files_delete)} files could not be processed due to being busy.")
 
-    tag_actions, tag_errors = find_disallowed_tags(args.dir)
+    tag_actions, tag_errors = find_disallowed_tags(args.dir, schema)
     write_tag_report(tag_actions, args.dir)
     affected_files = len({action['path'] for action in tag_actions})
     if args.dry_run:
@@ -184,4 +243,14 @@ def run(args):
         tag_errors.extend(apply_tag_actions(tag_actions))
         logger.info(f"Tag cleanup complete. {len(tag_actions)} disallowed tag(s) removed across {affected_files} file(s).")
     for message in tag_errors:
+        logger.error(f"Error: {message}")
+
+    padding_paths, padding_errors = find_missing_padding(args.dir)
+    write_padding_report(padding_paths, args.dir)
+    if args.dry_run:
+        logger.info(f"Dry run: {len(padding_paths)} file(s) missing a padding block would be repaired.")
+    else:
+        padding_errors.extend(apply_padding_repair(padding_paths))
+        logger.info(f"Padding repair complete. {len(padding_paths)} file(s) resaved to add a padding block.")
+    for message in padding_errors:
         logger.error(f"Error: {message}")

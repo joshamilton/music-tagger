@@ -41,6 +41,9 @@ def validate_inputs(args):
     For standardize: ensures that either a valid directory or file list is given
     For catalog: ensures that a valid directory path is given, and that the
         database output path is valid (the XLSX export path is derived from it)
+    For read, write: only --library-type classical is supported
+    For standardize: --library-type popular requires --dry-run or
+        --file-list (there is no live mode for popular)
 
     Args:
         args (argparse.Namespace): Parsed command-line arguments.
@@ -48,6 +51,18 @@ def validate_inputs(args):
     Raises:
         ValueError: If any of the input arguments are invalid.
     """
+    library_type = getattr(args, 'library_type', 'classical')
+    if args.command in ('read', 'write') and library_type != 'classical':
+        raise ValueError(
+            f"The '{args.command}' command supports only --library-type classical."
+        )
+    if args.command == 'standardize' and library_type == 'popular':
+        if not args.dry_run and not args.file_list:
+            raise ValueError(
+                "The 'standardize' command requires --dry-run or --file-list "
+                "when --library-type is popular (no live mode)."
+            )
+
     if args.command == 'read':
         if not args.dir or not os.path.isdir(args.dir):
             raise ValueError("Invalid or missing directory path containing music files.")
@@ -95,8 +110,10 @@ def validate_inputs(args):
             output_dir = os.path.dirname(args.output_file) or '.'
             if not os.path.isdir(output_dir):
                 raise ValueError("Invalid or missing directory for --output-file.")
-        # Retag mapping CSVs require --dir; rename CSVs do not.
-        if args.file_list and not args.dry_run:
+        # Retag mapping CSVs require --dir; rename CSVs do not. Classical only --
+        # the popular report's --file-list uses its own report format, not
+        # the classical rename/retag CSV shapes detect_file_list_kind expects.
+        if args.file_list and not args.dry_run and library_type == 'classical':
             kind = standardize.detect_file_list_kind(args.file_list)
             if kind == 'retag' and (not args.dir or not os.path.isdir(args.dir)):
                 raise ValueError("Retag --file-list requires a valid --dir.")
@@ -121,6 +138,10 @@ def build_log_parent_parser():
             each subcommand's parser.
     """
     parent = argparse.ArgumentParser(add_help=False)
+    parent.add_argument('--library-type', choices=['classical', 'popular'], required=True,
+                        help='Which library is being processed (no default). '
+                             'read and write support only classical; standardize '
+                             'supports popular via --dry-run/--file-list (no live mode).')
     parent.add_argument('--log-level', choices=['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'],
                         default='INFO', help='Logging verbosity shown on screen (default: INFO)')
     parent.add_argument('--log-file', default=None,
@@ -128,10 +149,18 @@ def build_log_parent_parser():
     return parent
 
 def main():
-    """Command-line utility for classical music file tagging and maintenance"""
+    """Command-line utility for music file tagging and collection maintenance.
+
+    Built for a classical library; cleanup and catalog also support a
+    separate popular-music library via --library-type, and standardize adds
+    popular-library genre/grouping checks and moves
+    (--library-type popular --dry-run / --file-list).
+    """
 
     log_parent = build_log_parent_parser()
-    parser = argparse.ArgumentParser(description='Classical music file tagger')
+    parser = argparse.ArgumentParser(
+        description='Music file tagger and collection maintenance (see --library-type)'
+    )
     subparsers = parser.add_subparsers(dest='command', required=True)
 
     read_parser = subparsers.add_parser('read', help='Read tags from music files', parents=[log_parent])
@@ -187,12 +216,14 @@ def main():
     standardize_parser.add_argument(
         '--file-list',
         help=(
-            'CSV to apply: rename plan (path, original_name, new_name) or '
-            'retag map (original_*/new_*); retag requires --dir'
+            'CSV to apply. Classical: a rename plan (path, original_name, new_name) or '
+            'retag map (original_*/new_*); retag requires --dir. Popular: the '
+            '--dry-run report, with planned rows edited in; requires --dir.'
         ),
     )
     standardize_parser.add_argument('--dry-run', action='store_true',
-                                    help='Write planned/flagged renames without making changes')
+                                    help='Write planned/flagged renames (or, for popular, the '
+                                         'combined genre/grouping report) without making changes')
     standardize_parser.add_argument(
         '--output-file',
         help='CSV report of planned/flagged renames (required with --dry-run)',

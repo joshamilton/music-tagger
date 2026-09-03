@@ -48,6 +48,20 @@ SAMPLE_TAGS = {
     'Movement': ['I. Allegro con brio'],
 }
 
+# Popular-library tags, keyed on the Vorbis keys the popular schema reads
+# (config/library-schema.yml). ALBUMARTIST is present because the track artist
+# ("Cropper, Steve") is not the album's billed artist.
+POPULAR_SAMPLE_TAGS = {
+    'ARTIST': ['Cropper, Steve'],
+    'ALBUMARTIST': ['Cropper, Steve and Felix Cavaliere'],
+    'ALBUM': ['Nudge It Up a Notch'],
+    'TITLE': ['One of Those Days'],
+    'DATE': ['2008'],
+    'GENRE': ['Soul'],
+    'TRACKNUMBER': ['1'],
+    'DISCNUMBER': ['1'],
+}
+
 ################################################################################
 ### Fake sox subprocess calls
 ################################################################################

@@ -1,0 +1,169 @@
+################################################################################
+### popular.py
+### Copyright (c) 2026, Joshua J Hamilton
+### Shared path decomposition for the popular library's fixed folder layout:
+###   <Super-Genre>/<Genre>/<Artist>/[Grouping]/<Album>/[Disc N]/NN - Title.flac
+### Used by catalog's "Genre vs Folder" and "Groupings" tabs, and by
+### standardize --library-type popular --check genre.
+################################################################################
+
+################################################################################
+### Import packages
+################################################################################
+
+import os
+import re
+from dataclasses import dataclass
+
+################################################################################
+### Constants
+################################################################################
+
+# A disc folder is dropped when locating the album folder.
+_DISC_FOLDER_RE = re.compile(r'^(?:cd|disc|disk)\s*\d+', re.IGNORECASE)
+
+################################################################################
+### Define types
+################################################################################
+
+@dataclass
+class PopularPath:
+    """
+    One popular-library path, split into its folder-structure parts.
+
+    Attributes:
+        super_genre (str): Top-level folder.
+        genre_segments (list): The Genre folder, as a single-element list;
+            empty if the path is too shallow to contain one. A list (not a
+            bare string) so callers that report on it (Genre vs Folder's
+            'Folder Depth') don't need a special case for "none".
+        artist (str or None): Artist folder name, or None if the path is too
+            shallow to contain one.
+        grouping (str or None): Whatever sits between the artist and the
+            album, verbatim (joined with '/' if there is more than one
+            level), or None if there isn't one. Not name-matched against any
+            list -- the target layout fixes the Genre and Artist folders by
+            position, so anything left over is the Grouping, whatever it is
+            called.
+        album_path (str): Absolute path to the album folder.
+        album_basename (str or None): Basename of album_path, or None if no
+            album folder could be located.
+    """
+    super_genre: str
+    genre_segments: list
+    artist: str | None
+    grouping: str | None
+    album_path: str
+    album_basename: str | None
+
+################################################################################
+### Define functions
+################################################################################
+
+def resolve_library_root(dir_path, schema):
+    """
+    Find the popular-library root (the folder whose immediate children are
+    the ten Super-Genre folders), starting from dir_path -- which may
+    already be the root, a Super-Genre folder, a Genre folder, or anywhere
+    further down (an Artist folder, a Grouping folder, an album).
+
+    Walks up from dir_path looking for the first folder -- dir_path itself,
+    or an ancestor -- whose name exactly matches one of schema.super_genres;
+    that folder's parent is the root. If no ancestor matches (dir_path is
+    already the root, or isn't under a recognized Super-Genre at all),
+    dir_path itself is returned, unchanged.
+
+    Args:
+        dir_path (str): Starting directory, typically --dir.
+        schema (LibrarySchema): The popular schema (needs super_genres).
+
+    Returns:
+        str: The resolved library root, as an absolute path.
+    """
+    current = os.path.abspath(dir_path)
+    while True:
+        if os.path.basename(current) in schema.super_genres:
+            return os.path.dirname(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return os.path.abspath(dir_path)
+
+
+def library_scope_depth(dir_path, root_dir):
+    """
+    How many folders below root_dir dir_path sits.
+
+    0 if dir_path is root_dir itself, 1 if dir_path is a Super-Genre
+    folder, 2 a Genre folder, and so on.
+
+    Args:
+        dir_path (str): The directory to measure (typically --dir).
+        root_dir (str): The library root, e.g. from resolve_library_root.
+
+    Returns:
+        int: The depth.
+    """
+    rel = os.path.relpath(os.path.abspath(dir_path), root_dir)
+    if rel == os.curdir:
+        return 0
+    return len(rel.split(os.sep))
+
+
+def decompose_popular_track_path(path, root_dir):
+    """
+    Split a popular-library path into its folder-structure parts.
+
+    Strips the filename and a trailing "Disc N" folder to locate the album
+    folder. Of what remains between the Super-Genre and the album: the
+    layout is fixed, so the first folder is always the Genre and the next
+    is always the Artist; anything left over before the album is the
+    Grouping, however many levels and whatever it is called.
+
+    Args:
+        path (str): Absolute track (or album) path under root_dir.
+        root_dir (str): The library root (see resolve_library_root).
+
+    Returns:
+        PopularPath or None: None if path is not under root_dir, or is
+            root_dir itself.
+    """
+    try:
+        rel = os.path.relpath(path, root_dir)
+    except ValueError:
+        return None
+    if rel == os.curdir or rel.startswith(os.pardir + os.sep) or rel == os.pardir:
+        return None
+
+    segments = rel.split(os.sep)
+    if len(segments) < 2:
+        return None
+
+    super_genre = segments[0]
+    file_segments = segments[:-1]                        # drop the filename
+    if len(file_segments) >= 2 and _DISC_FOLDER_RE.match(file_segments[-1]):
+        album_segments = file_segments[:-1]               # drop a trailing "Disc N"
+    else:
+        album_segments = file_segments
+    album_path = os.path.join(root_dir, *album_segments) if album_segments else root_dir
+    album_basename = album_segments[-1] if album_segments else None
+
+    between = album_segments[1:-1]                        # Genre, Artist, [Grouping...]
+    if not between:
+        genre_segments, artist, grouping = [], None, None
+    elif len(between) == 1:
+        genre_segments, artist, grouping = [between[0]], None, None
+    elif len(between) == 2:
+        genre_segments, artist, grouping = [between[0]], between[1], None
+    else:
+        genre_segments, artist, grouping = [between[0]], between[1], '/'.join(between[2:])
+
+    return PopularPath(
+        super_genre=super_genre,
+        genre_segments=genre_segments,
+        artist=artist,
+        grouping=grouping,
+        album_path=album_path,
+        album_basename=album_basename,
+    )

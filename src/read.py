@@ -13,6 +13,7 @@ import mutagen.flac
 import pandas as pd
 from tqdm import tqdm  # For better progress tracking
 
+from schema import get_schema
 from utils import TRACK_MILESTONE_INTERVAL, find_flac_files, normalize_nfc
 
 logger = logging.getLogger(__name__)
@@ -40,12 +41,9 @@ def get_flac_files(search_dir):
         raise ValueError("No FLAC files found in the specified directory.")
     return track_path_list
 
-ALLOWED_TAGS = [
-    'Composer', 'Album', 'Year Recorded', 'Orchestra', 'Conductor', 'Soloists', 'Arranger',
-    'Genre', 'DiscNumber', 'TrackNumber', 'Title', 'TrackTitle', 'Work', 'Work Number',
-    'InitialKey', 'Catalog #', 'Opus', 'Opus Number', 'Epithet', 'Movement',
-    'track transition duration', 'tool name'
-]
+# read is classical-only; its column set is the classical schema's allowed tags
+# (config/library-schema.yml).
+ALLOWED_TAGS = list(get_schema('classical').allowed_tags)
 
 def create_tags_dataframe(track_path_list):
     """
