@@ -31,7 +31,7 @@ Every command takes a `--library-type` flag (`classical` or `popular`). Most of 
 - Converts high-resolution FLAC files to 16-bit 44 kHz
 - Organizes album directories (Scans.pdf, disc folders, cleanup)
 - Standardizes album and disc folder names, renames CUE/LOG files to match the `Album` tag, and normalizes the `DiscNumber` and `TrackNumber` tags
-- For the popular library, checks and fixes where an album's `GENRE` tag disagrees with the `Super-Genre/Genre` folder layout, where a Grouping folder isn't on the allowed list, and where `ARTIST` / `ALBUMARTIST` tags or Artist folders don't follow the layout rules
+- For the popular library, checks and fixes where an album's `GENRE` tag disagrees with the `Super-Genre/Genre` folder layout, where a Grouping folder isn't on the allowed list, where `ARTIST` / `ALBUMARTIST` tags or Artist folders don't follow the layout rules, where an album folder name isn't the derived `[earliest DATE] ALBUM`, and where a `DATE` + `ALBUM` combination isn't unique for an artist
 - Builds a database and XLSX catalog of every tagged track, keyed on audio content so it survives renames
 - Writes a timestamped log file for every command, alongside the usual on-screen progress
 
@@ -274,7 +274,7 @@ The CSV file summarizes all actions performed, or that would be performed in `--
 ### Standardize
 Rename album and disc folders to standard form, rename each album's CUE/LOG files to match its `Album` tag, and normalize the `DiscNumber` tag. Also supports bulk retagging of specific field values.
 
-`--library-type classical` (folder renaming, CUE/LOG renaming, bulk retagging below) has a live `--dir`-only mode that changes files on disk directly. `--library-type popular` never does: every popular change goes through `--dry-run` to write a report, then `--file-list` to apply it, so the changes are always reviewed before anything moves; see "Popular library standardize" below.
+`--library-type classical` (folder renaming, CUE/LOG renaming, bulk retagging below) has a live `--dir`-only mode that changes files on disk directly. `--library-type popular` mostly doesn't: most popular changes go through `--dry-run` to write a report, then `--file-list` to apply it, so they're reviewed before anything moves -- except a naming-only album rename and trimming leading/trailing whitespace from `ARTIST` / `ALBUMARTIST` / `ALBUM` tags, which a bare `--dir` popular live run applies immediately, the same as classical; see "Popular library standardize" below.
 
 #### Folder renaming
 
@@ -381,12 +381,21 @@ The popular library's folder layout is `Super-Genre/Genre/Artist/[Grouping]/Albu
 - where an album's `GENRE` tag disagrees with its `Super-Genre/Genre` location, using the allowed Super-Genres and Genres in `config/library-schema.yml` (taken from `super-genres.md`)
 - a Super-Genre or Genre folder that doesn't belong there at all
 - a Grouping folder (the optional folder between Artist and the album, e.g. `Studio`, `Live`, `Compilation`, `Box Set`) whose name isn't in the `groupings` list in `config/library-schema.yml`
-- an album whose `ARTIST` / `ALBUMARTIST` tags don't match its Artist folder: it should be either a single-artist album (every track `ARTIST` = the folder name, no `ALBUMARTIST`) or a compilation (every track carries `ALBUMARTIST` = the folder name), and it is neither
+- an album whose `ARTIST` / `ALBUMARTIST` tags don't match its Artist folder: it should be either a single-artist album (every track `ARTIST` = the folder name, no `ALBUMARTIST`) or a compilation (every track carries `ALBUMARTIST` = the folder name), and it is neither.
 - an Artist folder whose albums don't all resolve to the same artist
+- an album folder whose name isn't the derived `[earliest DATE] ALBUM`: a name that isn't `[YYYY] Title` at all, a `[YYYYa]` year-letter suffix, a compound folder that chains two dated releases, tracks that disagree on `ALBUM` or `DATE`, a `DATE` tag that isn't a plain four-digit year (a full date, "c. 1975", or digits run together all count as defective and block deriving the name until fixed), a folder year that isn't the earliest `DATE` tag, or a title that doesn't match the `ALBUM` tag
+- a `DATE` + `ALBUM` combination that more than one album folder uses for the same artist (`ALBUMARTIST` where the album has one, otherwise `ARTIST`)
 
-There is no live mode: every change goes through this report, then `--file-list` to apply it, so the classification is always reviewed first.
+`ARTIST` / `ALBUMARTIST` / `ALBUM` values and Artist/Album folder names must have no leading or trailing whitespace. A stray space at the start or end of a value (or a folder name) is its own reported defect, and on an `ALBUM` tag it also blocks deriving `new_album` until fixed, since the tag text goes into the folder name verbatim.
 
-`--dir` can point at the library root, or at any Super-Genre or Genre folder inside it, to check just that subtree -- the true library root is found automatically by walking up from `--dir` to the nearest folder named like one of the ten Super-Genres, so every path in the report is relative to the real root, not to wherever `--dir` happened to point.
+Every change goes through this report, then `--file-list` to apply it, so the classification is always reviewed first -- with two exceptions, both applied immediately by a bare `--dir` live run (`standardize --library-type popular --dir "path/to/popular/library"`, no `--dry-run`, no `--file-list`), the same way classical's live mode works: it renames/rewrites on disk and logs progress, and does not write a CSV.
+
+- A naming-only album rename: the folder just needs to become the derived `[earliest DATE] ALBUM`, nothing else wrong -- never edits a tag, so it doesn't need review.
+- Leading/trailing whitespace cleanup: a stray leading or trailing space is trimmed from `ARTIST`, `ALBUMARTIST`, and `ALBUM` tags whenever doing so alone would make that check fully pass -- an `ARTIST`/`ALBUMARTIST` trim is skipped if a genuine identity ambiguity would remain even once clean (that still needs `--file-list`), but `ALBUM` is trimmed regardless of any other, unrelated problem the album has. An Artist folder whose only problem is leading/trailing whitespace on its own name is renamed the same way. Trimming an `ALBUM` tag that makes a naming-only rename newly derivable is picked up by the rename step above in the same run.
+
+An album that also needs a Genre move, or that has any other problem, is left untouched and still shows up in the next `--dry-run`. A rename whose destination is contested -- another album folder derives the identical name (a real `DATE` + `ALBUM` collision for that artist, the same thing an `album-collision` row flags), or a folder already sits there -- is also left untouched rather than applied and erroring partway through; a warning names the source folders involved so the collision can be resolved by hand.
+
+`--dir` can point at the library root, or at any Super-Genre or Genre folder inside it, to check just that subtree -- the true library root is found automatically by walking up from `--dir` to the outermost ancestor folder named like one of the ten Super-Genres (some Super-Genres, e.g. `Rock`, also have a catch-all Genre of the same name inside them, so the walk can't stop at the first match), so every path in the report is relative to the real root, not to wherever `--dir` happened to point.
 
 ```bash
 python src/tagger.py \
@@ -397,20 +406,45 @@ python src/tagger.py \
     --output-file "report.csv"
 ```
 
+Live mode (naming-only renames plus leading/trailing whitespace cleanup, applied immediately, no CSV):
+
+```bash
+python src/tagger.py \
+    standardize \
+    --library-type popular \
+    --dir "path/to/popular/library"
+```
+
+On a large library, walking every album folder and reading every FLAC's tags is most of the cost of both `--dry-run` and the live run -- and once most of the library is already clean, that full walk is spent almost entirely re-confirming albums that don't need anything. `--scope-file` skips it: give it a previous report (or any CSV with a `path` column), and only the album folders found under its unique paths are checked, live-cleaned, or renamed, instead of walking `--dir` from scratch. Works with `--dry-run` or a bare `--dir` live run; not with `--file-list` (which already has its own explicit row list). The trade-off: a Grouping/Artist-folder/`DATE`+`ALBUM`-collision problem can only be reported if it happens to involve an album inside this run's scope, so run an occasional unscoped `--dry-run` to catch anything new elsewhere in the library.
+
+```bash
+python src/tagger.py \
+    standardize \
+    --library-type popular \
+    --dir "path/to/popular/library" \
+    --dry-run \
+    --output-file "report.csv" \
+    --scope-file "report.csv"
+```
+
 Every row shares one column set:
 
-- `type` (`album` \| `genre-folder` \| `grouping-folder` \| `artist-folder`), `path`
-- `super_genre`, `genre_folder` (the current Genre folder, blank if there is none), `genre_tag` (album rows only), `artist`, `album_artist` (the distinct `ARTIST`/`ALBUMARTIST` values the album's tracks carry; on an `artist-folder` row, the folder name), `grouping`
+- `type` (`album` \| `genre-folder` \| `grouping-folder` \| `artist-folder` \| `album-collision`), `path`
+- `super_genre`, `genre_folder` (the current Genre folder, blank if there is none), `genre_tag` (album rows only), `album_tag` (album rows: the distinct `ALBUM` tag values; `album-collision` rows: the shared derived `[YYYY] Title`), `date_tag` (album rows: the distinct `DATE` tag values), `artist`, `album_artist` (the distinct `ARTIST`/`ALBUMARTIST` values the album's tracks carry; on an `artist-folder` row, the folder name), `grouping`
 - `status` (`planned` \| `flagged`), `flag_reason` (populated only when `status` is `flagged`; every reason that applied, `; `-joined). Albums already filed correctly are counted in the run summary but left out of the report, so the file holds only rows that need a decision.
-- `new_super_genre`, `new_genre_folder`, `new_grouping`, `new_artist`, `new_albumartist`, `new_path`
+- `new_super_genre`, `new_genre_folder`, `new_grouping`, `new_artist`, `new_albumartist`, `new_album` (the derived `[earliest DATE] ALBUM` folder name; used as the rename target when a naming-only fix is `planned`), `new_path`
 
 A `flagged` album needs attention: a missing `GENRE` tag, tracks that disagree with each other, a `GENRE` value that isn't an allowed genre, an album with no artist folder above it, or `ARTIST` / `ALBUMARTIST` tags that don't match the Artist folder. For the artist case the `flag_reason` says which column to fill: `new_artist` = folder name for a single-artist album (rewrites `ARTIST` on every track, drops every `ALBUMARTIST`), or `new_albumartist` = folder name for a compilation (sets `ALBUMARTIST` on every track, leaves `ARTIST`). Fill one and set `status` to `planned`. An album with an artist problem is `flagged` even when its genre could otherwise be moved automatically; apply the artist fix, re-run, and the genre move then appears as `planned`. A `genre-folder` row flags a folder itself, independent of any album inside it: an unrecognized top-level folder, or a Super-Genre's child folder that isn't one of its allowed genres. There's no automatic fix for a `genre-folder` row -- it disappears on its own once every album under it has moved out.
 
-A `planned` album has one shared, allowed `GENRE` tag and no artist problem, but its current location doesn't match: wrong Super-Genre, wrong Genre folder within the right Super-Genre, or a leftover nested Genre folder. `new_super_genre` / `new_genre_folder` / `new_path` are filled in automatically and are ready to apply as-is.
+A `planned` album has one shared, allowed `GENRE` tag and no artist or ALBUM-naming problem beyond a folder name that just needs to match the derived `new_album`, but something about it still needs to move: wrong Super-Genre, wrong Genre folder within the right Super-Genre, a leftover nested Genre folder, a folder name that doesn't yet equal `new_album` (a year-letter suffix, a folder year that isn't the earliest `DATE`, or a title that doesn't match `ALBUM`), or both a genre move and a rename at once. `new_super_genre` / `new_genre_folder` / `new_path` are filled in automatically and are ready to apply as-is; a naming-only fix touches no tag, only the folder name. A pure naming-only row (no Genre move mixed in) doesn't need this round trip at all -- a bare `--dir` live run applies it immediately (see above); it only shows up here if you ran `--dry-run` before the live run got to it.
 
 A `flagged` `grouping-folder` row is a Grouping folder whose name isn't allowed (multiple albums under the same offending folder collapse into one row). Unlike a genre move, there's no automatic target: fill in `new_grouping` with an allowed name and change `status` to `planned` for the ones to fix this round; `new_path` can be left blank (it's derived from `new_grouping`) or filled in by hand.
 
 A `flagged` `artist-folder` row is an Artist folder whose albums don't all resolve to the folder's own name; the `flag_reason` lists the album folders that cause it. Fix those album rows -- `--file-list` never applies an `artist-folder` row, and it clears on its own once the album rows under it are fixed and the report is re-run. (The same Artist folder name may sit at more than one path in the tree; that is allowed and not flagged.)
+
+`new_album` is the derived `[earliest DATE] ALBUM` (an ASCII colon in the `ALBUM` tag becomes ` -` in the folder name, matching the classical convention; a folder that still uses the full-width colon `：` or `;` fails the match and is flagged). When the *only* thing wrong with an album's naming is that its folder doesn't yet match `new_album` -- a year-letter suffix, a folder year that isn't the earliest `DATE`, whitespace on the folder's own name, or a plain title mismatch -- that's safe to fix automatically, since it never touches a tag: the row comes back `planned` with `new_path` ending in `new_album`, ready to apply via `--file-list` like a genre move (if the Genre also needs to move, both land in the same `new_path`, one `os.rename` at apply time). Everything else about ALBUM naming stays flag-only, because there's no derived name to rename to: a folder name that isn't `[YYYY] Title` at all, a compound folder chaining two dated releases, a missing/mixed/whitespace-padded `ALBUM` tag, or a `DATE` tag that isn't a plain four-digit year. Fix the tags or split the folder by hand, then re-run `--dry-run`.
+
+A `flagged` `album-collision` row is a `DATE` + `ALBUM` combination that more than one album folder resolves to for the same artist (keyed on `ALBUMARTIST` where the album has one, otherwise `ARTIST`); the `flag_reason` lists the colliding folders. `--file-list` never applies it; resolve the duplicate by hand. The complete uniqueness check needs a full-library `--dry-run` -- a scoped `--dir` run only compares albums inside that subtree.
 
 Apply the reviewed report:
 
@@ -422,7 +456,7 @@ python src/tagger.py \
     --file-list "report.csv"
 ```
 
-`planned` rows apply in this order: artist retags first (`new_artist` / `new_albumartist` rows rewrite `ARTIST` / `ALBUMARTIST` on every FLAC in the album in place, including `Disc N` folders; no folder is moved and the audio checksum is unchanged), then album genre moves (creating destination folders as needed; an existing destination is refused, not overwritten), then `grouping-folder` renames -- or, if the chosen `new_grouping` name already exists as a sibling, a merge into it (a colliding album name inside the merge is left in place and reported, not lost). After a move or rename, any folder left empty behind it is removed, up to but never past a Super-Genre folder (a folder holding only `.DS_Store` counts as empty). A single album row can't be both a genre move and an artist retag; if it needs both, apply the artist fix, re-run `--dry-run`, then apply the genre move.
+`planned` rows apply in this order: artist retags first (`new_artist` / `new_albumartist` rows rewrite `ARTIST` / `ALBUMARTIST` on every FLAC in the album in place, including `Disc N` folders; no folder is moved and the audio checksum is unchanged), then album moves/renames -- a genre move, a naming-only rename to `new_album`, or both combined into one destination (creating destination folders as needed; an existing destination is refused, not overwritten) -- then `grouping-folder` renames -- or, if the chosen `new_grouping` name already exists as a sibling, a merge into it (a colliding album name inside the merge is left in place and reported, not lost). After a move or rename, any folder left empty behind it is removed, up to but never past a Super-Genre folder (a folder holding only `.DS_Store` counts as empty). A single album row can't be both a move/rename and an artist retag; if it needs both, apply the artist fix, re-run `--dry-run`, then apply the move/rename.
 
 If an album both needs a genre move and sits under a Grouping folder that also needs fixing, apply the genre fix first, then re-run `--dry-run` to get a fresh report before filling in and applying the Grouping fix -- a Grouping row's `path` can go stale if its Artist folder moved as part of a genre fix in the same batch (this fails safely with a "missing source" error rather than moving anything to the wrong place).
 
@@ -473,7 +507,7 @@ The XLSX export always has a `Tracks` tab mirroring the full table (with the dis
   - The other four are the distinct values of `GENRE`, `DATE`, `ALBUM`, and `TITLE`.
   - A track whose tag is missing or empty shows as `(none)` at the top of the list (for `Unique Artists`, only a track with neither `ARTIST` nor `ALBUMARTIST`), so an untagged file stays visible instead of becoming a blank row.
 
-Folder-vs-tag review for the popular library (genre folders, Grouping folders, Artist folders) is done by `standardize --library-type popular`, not by `catalog`; see "Popular library standardize" above.
+Folder-vs-tag review for the popular library (genre folders, Grouping folders, Artist folders, album folder names) is done by `standardize --library-type popular`, not by `catalog`; see "Popular library standardize" above.
 
 If any checksums were missing, `catalog` also writes `missing_checksums.csv` in the same directory as `--db`; if any genuine audio duplicates were found, it writes `duplicates.csv` there too (see "Track identity" above for both).
 
@@ -489,11 +523,11 @@ What each command does with `--library-type popular` today:
 
 - `cleanup` — strips any tag not in the popular list above (file keep-list is unchanged).
 - `catalog` — a full inventory, same shape as the classical catalog: a popular-schema SQLite database and an XLSX with a per-track `Tracks` tab plus the `Unique Genres`, `Unique Artists`, `Unique Dates`, `Unique Albums`, and `Unique Titles` lists. Keep it in a different `--db` file from the classical catalog.
-- `standardize` — checks and fixes where an album's `GENRE` tag disagrees with the `Super-Genre/Genre` folder layout, where a Grouping folder isn't on the allowed list, and where an album's `ARTIST` / `ALBUMARTIST` tags don't match its Artist folder (album-level tag fixes apply via `--file-list`; per-track edits and folder merges stay manual); see "Popular library standardize" above. No live mode: `--dry-run` writes a report, `--file-list` applies it.
+- `standardize` — checks and fixes where an album's `GENRE` tag disagrees with the `Super-Genre/Genre` folder layout, where a Grouping folder isn't on the allowed list, where an album's `ARTIST` / `ALBUMARTIST` tags don't match its Artist folder, and where an album folder's name doesn't yet match the derived `[earliest DATE] ALBUM` (album-level tag fixes and naming-only renames both apply via `--file-list`; per-track edits and folder merges stay manual). It also flags, without fixing, a folder name that isn't `[YYYY] Title` at all, a compound folder, tracks that disagree on `ALBUM` / `DATE`, and `DATE` + `ALBUM` combinations that aren't unique for an artist. See "Popular library standardize" above. `--dry-run` writes a report and `--file-list` applies it for everything that needs review; a bare `--dir` with neither flag applies the two cases that don't need review (a naming-only album rename, and trimming leading/trailing whitespace from `ARTIST` / `ALBUMARTIST` / `ALBUM` tags and Artist folder names).
 - `remove-flac`, `convert`, `structure` — accept the flag but behave the same as for `classical`.
 - `read`, `write` — not supported; they exit with an error.
 
-Popular-library album-name standardization, `ARTIST` folder-name normalization (`Last, First` / `Name, The` folder renames and enforcing the `Last, First`, sorted, `;`-delimited form on the tag), per-track `ARTIST` edits, and the `feat.`/`with` clean-up are not implemented yet.
+Applying the album-folder renames and `ALBUM` retags from the report, `ARTIST` folder-name normalization (`Last, First` / `Name, The` folder renames and enforcing the `Last, First`, sorted, `;`-delimited form on the tag), per-track `ARTIST` edits, and the `feat.`/`with` clean-up are not implemented yet.
 
 ### Error Handling
 - Failed tag operations are logged to a separate Excel file

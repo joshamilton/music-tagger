@@ -40,6 +40,8 @@ from src.standardize import (
     disc_pad_width,
     earliest_year,
     empty_unique_tag_sets,
+    find_album_folders,
+    find_album_folders_quiet,
     find_cue_log_files,
     flip_to_last_first,
     format_conductor,
@@ -107,6 +109,40 @@ def test_album_folder_for_file_direct_and_via_disc():
         album_folder_for_file("/lib/Composer/Album/Disc 1/track.flac")
         == "/lib/Composer/Album"
     )
+
+################################################################################
+### find_album_folders
+################################################################################
+
+def test_find_album_folders_deduplicates_repeated_walk_entries(tmp_path, mocker):
+    # a directory walk should never yield the same path twice, but a
+    # network share can (a bind mount, an alias, a listing glitch), and
+    # every downstream consumer (a dry-run report, a live rename) assumes
+    # one entry per unique album folder -- a repeated entry would
+    # otherwise become a duplicate row and, in a live rename, a second
+    # attempt on an already-moved source.
+    album = tmp_path / "Artist" / "[1959] Album"
+    album.mkdir(parents=True)
+    (album / "01.flac").write_text("dummy")
+
+    def fake_walk(*_args, **_kwargs):
+        yield str(tmp_path), ["Artist"], []
+        yield str(tmp_path / "Artist"), ["[1959] Album"], []
+        yield str(album), [], ["01.flac"]
+        yield str(album), [], ["01.flac"]  # the same folder, listed twice
+
+    mocker.patch('src.standardize.walk_with_progress', side_effect=fake_walk)
+
+    assert find_album_folders(str(tmp_path)) == [str(album)]
+
+def test_find_album_folders_quiet_finds_the_same_albums_with_no_progress_bar(tmp_path, mocker):
+    album = tmp_path / "Artist" / "[1959] Album"
+    album.mkdir(parents=True)
+    (album / "01.flac").write_text("dummy")
+    walk_spy = mocker.patch('src.standardize.walk_with_progress')
+
+    assert find_album_folders_quiet(str(tmp_path)) == [str(album)]
+    walk_spy.assert_not_called()
 
 ################################################################################
 ### build_disc_mappings
@@ -350,6 +386,60 @@ def test_analyze_album_flags_conflicting_albums(tmp_path):
     )
     assert row["status"] == "flagged"
     assert "conflicting Album" in row["flag_reason"]
+
+
+def test_analyze_album_flags_padded_album(tmp_path):
+    album = tmp_path / "Album"
+    album.mkdir()
+    row = analyze_album(
+        str(album),
+        track_tags=[tags(year="2000", album="Echoes ", orchestra="O")],
+    )
+    assert row["status"] == "flagged"
+    assert "Album has leading/trailing whitespace on 1 of 1 track(s)" in row["flag_reason"]
+    assert row["new_name"] == ""
+
+
+def test_analyze_album_flags_padded_orchestra_conductor_soloists(tmp_path):
+    album = tmp_path / "Album"
+    album.mkdir()
+    row = analyze_album(
+        str(album),
+        track_tags=[tags(
+            year="2000", album="X",
+            orchestra=" O1", conductor="C1 ", soloists=" S1 ",
+        )],
+    )
+    assert row["status"] == "flagged"
+    for field in ("Orchestra", "Conductor", "Soloists"):
+        assert f"{field} has leading/trailing whitespace on 1 of 1 track(s)" in row["flag_reason"]
+    assert row["new_name"] == ""
+
+
+def test_analyze_album_padded_tag_on_only_some_tracks_is_counted(tmp_path):
+    album = tmp_path / "Album"
+    album.mkdir()
+    row = analyze_album(
+        str(album),
+        track_tags=[
+            tags(year="2000", album="A ", orchestra="O"),
+            tags(year="2000", album="A", orchestra="O"),
+        ],
+    )
+    assert row["status"] == "flagged"
+    assert "Album has leading/trailing whitespace on 1 of 2 track(s)" in row["flag_reason"]
+
+
+def test_analyze_album_clean_tags_unaffected(tmp_path):
+    # regression guard: no whitespace reason appears for a clean run
+    album = tmp_path / "Album"
+    album.mkdir()
+    row = analyze_album(
+        str(album),
+        track_tags=[tags(year="2000", album="X", orchestra="O", conductor="C")],
+    )
+    assert row["status"] == "planned"
+    assert "whitespace" not in row["flag_reason"]
 
 ################################################################################
 ### disc apply

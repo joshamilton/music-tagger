@@ -27,6 +27,7 @@ from utils import (
     filenames_match,
     find_flac_files,
     get_tag,
+    has_untrimmed_whitespace,
     parse_disc_number,
     parse_track_number,
     rename_case_only,
@@ -177,6 +178,13 @@ def is_album_folder(directory):
 def find_album_folders(root_dir):
     """
     Walk root_dir and return album folder paths (with or without disc children).
+
+    Deduplicated: a directory walk should never yield the same path twice,
+    but a network share can (a bind mount, an alias, a listing glitch), and
+    every downstream consumer -- the dry-run report, a live rename --
+    assumes one row per unique album folder. A dirpath repeated in the walk
+    would otherwise become a duplicate row and, in a live rename, a second
+    attempt on an already-moved source ("missing source").
     """
     albums = []
     for dirpath, dirnames, _ in walk_with_progress(root_dir, desc="Finding albums", unit="folder"):
@@ -185,7 +193,23 @@ def find_album_folders(root_dir):
             if len(albums) % ALBUM_MILESTONE_INTERVAL == 0:
                 logger.info(f"Found {len(albums)} album folders so far...")
             dirnames[:] = [d for d in dirnames if parse_disc_number(d) is None]
-    return sorted(albums)
+    return sorted(set(albums))
+
+
+def find_album_folders_quiet(root_dir):
+    """
+    Same walk as find_album_folders, but with no progress bar or milestone
+    logging of its own -- for a caller (standardize_popular.
+    find_album_folders_under_paths) that calls this once per scoped path
+    and reports progress itself, over that list of paths, rather than
+    showing one tiny, spammy "Finding albums" bar per call.
+    """
+    albums = []
+    for dirpath, dirnames, _ in os.walk(root_dir):
+        if is_album_folder(dirpath):
+            albums.append(dirpath)
+            dirnames[:] = [d for d in dirnames if parse_disc_number(d) is None]
+    return sorted(set(albums))
 
 
 def find_album_folders_with_discs(root_dir):
@@ -580,6 +604,12 @@ def analyze_album(album_path, track_tags=None):
     """
     Analyze an album folder and return an album plan row.
 
+    Leading/trailing whitespace (utils.has_untrimmed_whitespace) on any
+    track's Album, Orchestra, Conductor, or Soloists value is its own flag
+    reason, checked alongside the existing missing/tie checks -- an album
+    with one is 'flagged', never 'planned', so a stray space in a tag
+    can't reach apply_plan_live and get written into a real folder name.
+
     Args:
         album_path (str): Path to the album directory.
         track_tags (list|None): Optional preloaded tag dicts (for tests).
@@ -625,6 +655,16 @@ def analyze_album(album_path, track_tags=None):
         flag_reasons.append("tie for most common Conductor")
     if solo_tie:
         flag_reasons.append("tie for most common Soloists")
+
+    for label, values in (
+        ('Album', albums), ('Orchestra', orchestras),
+        ('Conductor', conductors), ('Soloists', soloists_list),
+    ):
+        bad = sum(1 for value in values if has_untrimmed_whitespace(value))
+        if bad:
+            flag_reasons.append(
+                f"{label} has leading/trailing whitespace on {bad} of {len(track_tags)} track(s)"
+            )
 
     conductor_chosen = format_conductor(conductor_raw)
     soloist_chosen = format_soloists(soloists_raw) if soloists_raw else None
@@ -1460,32 +1500,46 @@ def run(args):
     track number and renames each track file to match, renames CUE/LOG
     files to match the Album tag, and renames disc and album folders.
 
-    Popular: there is no live mode -- every change goes through --dry-run
-    then --file-list, so the GENRE tag classification is always reviewed
-    before anything moves.
+    Popular: most changes go through --dry-run then --file-list, so the
+    GENRE tag classification and every folder move is reviewed before
+    anything happens. The exceptions are a bare --dir live mode: a
+    naming-only album rename, plus trimming leading/trailing whitespace
+    from ARTIST/ALBUMARTIST/ALBUM tags and Artist folder names.
     --dry-run walks the tree and writes one combined report: structural
     genre-folder rows, one row per album reconciling its GENRE tag against
-    its Super-Genre/Genre folder location, and one row per Grouping folder
-    not in popular.groupings; see standardize_popular.run_dry_run.
-    --file-list applies every 'planned' row: album (genre) moves first,
-    then Grouping-folder renames; see standardize_popular.run_apply. A
-    Grouping-folder row's new_grouping is filled in by hand -- there is no
-    automatic target for it, unlike a genre move.
+    its Super-Genre/Genre folder location, its ARTIST/ALBUMARTIST tags
+    against its Artist folder, and its folder name against the derived
+    "[earliest DATE] ALBUM", one row per Grouping folder not in
+    popular.groupings, one row per non-compliant Artist folder, and one
+    row per (artist, "[YYYY] Title") that more than one album folder
+    resolves to; see standardize_popular.run_dry_run.
+    --file-list applies every 'planned' row: artist retags first, then
+    album moves/renames (a genre move, a naming-only rename, or both
+    combined), then Grouping-folder renames; see
+    standardize_popular.run_apply. A Grouping-folder row's new_grouping is
+    filled in by hand -- there is no automatic target for it, unlike a
+    genre move. ALBUM-naming findings other than a pure naming-only
+    mismatch, Artist-folder rows, and album-collision rows are flag-only.
+    A bare --dir (no --dry-run, no --file-list) skips the CSV round trip:
+    it trims a stray leading/trailing space from ARTIST/ALBUMARTIST/ALBUM
+    tags and Artist folder names where that alone makes the check pass,
+    then renames every album whose only remaining problem is a folder
+    name that doesn't yet match its derived ALBUM name. Both are
+    deterministic and need no review; see standardize_popular.run_live.
+    Everything else still requires --dry-run and --file-list.
     """
     if getattr(args, 'library_type', 'classical') == 'popular':
         # Deferred import: standardize_popular imports helpers from this
         # module, so importing it at module load time would be circular.
-        from standardize_popular import run_apply, run_dry_run
+        from standardize_popular import run_apply, run_dry_run, run_live
         if args.dry_run:
             run_dry_run(args)
             return
         if args.file_list:
             run_apply(args)
             return
-        raise ValueError(
-            "standardize --library-type popular requires --dry-run or "
-            "--file-list; there is no live mode."
-        )
+        run_live(args)
+        return
 
     dry_run = args.dry_run
     file_list = getattr(args, 'file_list', None)

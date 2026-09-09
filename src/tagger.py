@@ -42,8 +42,13 @@ def validate_inputs(args):
     For catalog: ensures that a valid directory path is given, and that the
         database output path is valid (the XLSX export path is derived from it)
     For read, write: only --library-type classical is supported
-    For standardize: --library-type popular requires --dry-run or
-        --file-list (there is no live mode for popular)
+    For standardize: --library-type popular with neither --dry-run nor
+        --file-list is a live one-pass rename plus leading/trailing
+        whitespace cleanup; --dir is still required for it, checked below
+        alongside classical's bare --dir live mode
+    For standardize: --scope-file (popular --dry-run or bare --dir only,
+        never with --file-list) must exist; it replaces the walk over
+        --dir with the album folders found under its listed paths
 
     Args:
         args (argparse.Namespace): Parsed command-line arguments.
@@ -56,12 +61,6 @@ def validate_inputs(args):
         raise ValueError(
             f"The '{args.command}' command supports only --library-type classical."
         )
-    if args.command == 'standardize' and library_type == 'popular':
-        if not args.dry_run and not args.file_list:
-            raise ValueError(
-                "The 'standardize' command requires --dry-run or --file-list "
-                "when --library-type is popular (no live mode)."
-            )
 
     if args.command == 'read':
         if not args.dir or not os.path.isdir(args.dir):
@@ -117,6 +116,14 @@ def validate_inputs(args):
             kind = standardize.detect_file_list_kind(args.file_list)
             if kind == 'retag' and (not args.dir or not os.path.isdir(args.dir)):
                 raise ValueError("Retag --file-list requires a valid --dir.")
+        scope_file = getattr(args, 'scope_file', None)
+        if scope_file:
+            if library_type != 'popular':
+                raise ValueError("--scope-file supports only --library-type popular.")
+            if args.file_list:
+                raise ValueError("Do not combine --scope-file with --file-list.")
+            if not os.path.isfile(scope_file):
+                raise ValueError("Invalid or missing --scope-file path.")
     elif args.command == 'catalog':
         if not args.dir or not os.path.isdir(args.dir):
             raise ValueError("Invalid or missing directory path containing music files.")
@@ -141,7 +148,8 @@ def build_log_parent_parser():
     parent.add_argument('--library-type', choices=['classical', 'popular'], required=True,
                         help='Which library is being processed (no default). '
                              'read and write support only classical; standardize '
-                             'supports popular via --dry-run/--file-list (no live mode).')
+                             'supports popular via --dry-run/--file-list, plus a bare '
+                             '--dir live mode for naming-only album renames.')
     parent.add_argument('--log-level', choices=['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'],
                         default='INFO', help='Logging verbosity shown on screen (default: INFO)')
     parent.add_argument('--log-file', default=None,
@@ -227,6 +235,16 @@ def main():
     standardize_parser.add_argument(
         '--output-file',
         help='CSV report of planned/flagged renames (required with --dry-run)',
+    )
+    standardize_parser.add_argument(
+        '--scope-file',
+        help=(
+            'Popular only, with --dry-run or bare --dir (live mode): a CSV (typically a '
+            'previous --dry-run report) whose unique path values replace the walk over --dir, '
+            'so only album folders under those paths are checked/cleaned. Speeds up a '
+            'large library where only a small, shrinking set of albums still need attention; '
+            'run an occasional --dry-run without it to catch anything elsewhere.'
+        ),
     )
 
     catalog_parser = subparsers.add_parser(

@@ -14,10 +14,11 @@ import unicodedata
 import pytest
 
 from src.utils import (
-    album_folder_for_file, filenames_match, get_all_tag_values, get_audio_md5,
-    get_repo_root, get_tag, is_missing_checksum, normalize_nfc, parse_disc_number,
-    parse_track_number, rename_case_only, repair_missing_checksum, setup_logging,
-    track_pad_width, walk_with_progress,
+    album_folder_for_file, filenames_match,
+    get_all_tag_values, get_audio_md5, get_repo_root, get_tag,
+    has_untrimmed_whitespace, is_missing_checksum, normalize_nfc,
+    parse_disc_number, parse_track_number, rename_case_only, repair_missing_checksum,
+    setup_logging, strip_whitespace_defect, track_pad_width, walk_with_progress,
 )
 
 from tests.conftest import FakeAudio, FakeCompletedProcess, make_flac_side_effect, mock_sox_failure, mock_sox_success
@@ -91,6 +92,49 @@ def test_get_all_tag_values_missing_returns_none():
 def test_get_all_tag_values_falls_back_to_later_key():
     audio = FakeAudio({'ALBUM ARTIST': ['Various Artists']})
     assert get_all_tag_values(audio, 'ALBUMARTIST', 'ALBUM ARTIST') == 'Various Artists'
+
+def test_get_tag_preserves_leading_and_trailing_whitespace():
+    # A stray space is a data defect the tool should be able to see and
+    # flag, not silently clean up on read.
+    audio = FakeAudio({'ARTIST': [' Davis, Miles ']})
+    assert get_tag(audio, 'ARTIST') == ' Davis, Miles '
+
+def test_get_tag_all_whitespace_value_treated_as_absent():
+    audio = FakeAudio({'ARTIST': ['   '], 'ALBUM': ['X']})
+    assert get_tag(audio, 'ARTIST') is None
+    assert get_tag(audio, 'ARTIST', 'ALBUM') == 'X'
+
+def test_get_all_tag_values_preserves_whitespace_and_drops_blank_values():
+    audio = FakeAudio({'ARTIST': [' Davis, Miles', 'Coltrane, John ', '   ']})
+    assert get_all_tag_values(audio, 'ARTIST') == ' Davis, Miles; Coltrane, John '
+
+def test_has_untrimmed_whitespace():
+    assert has_untrimmed_whitespace(' Davis, Miles') is True
+    assert has_untrimmed_whitespace('Davis, Miles ') is True
+    assert has_untrimmed_whitespace('  Davis, Miles') is True
+    assert has_untrimmed_whitespace('Davis, Miles  ') is True
+    assert has_untrimmed_whitespace('Davis, Miles') is False
+    assert has_untrimmed_whitespace('') is False
+    assert has_untrimmed_whitespace(None) is False
+
+def test_has_untrimmed_whitespace_no_exception_for_a_boundary_ellipsis():
+    # the rule is plain "no leading/trailing whitespace" -- a space against
+    # a leading or trailing ellipsis is a defect like any other
+    assert has_untrimmed_whitespace(' ...And You Will Know Us by the Trail of Dead') is True
+    assert has_untrimmed_whitespace('Bringing Down the Light ... ') is True
+    # an ellipsis with no surrounding whitespace at the edge is fine
+    assert has_untrimmed_whitespace('...And You Will Know Us') is False
+    assert has_untrimmed_whitespace('Bringing Down the Light...') is False
+
+def test_strip_whitespace_defect_trims_leading_and_trailing_whitespace():
+    assert strip_whitespace_defect('  Sound...Star  ') == 'Sound...Star'
+    assert strip_whitespace_defect(' ...And You Will Know Us') == '...And You Will Know Us'
+    assert strip_whitespace_defect('Bringing Down the Light... ') == 'Bringing Down the Light...'
+    assert strip_whitespace_defect('AC/DC') == 'AC/DC'  # internal characters untouched
+    assert strip_whitespace_defect('  Davis, Miles  ') == 'Davis, Miles'
+    assert strip_whitespace_defect('Davis, Miles') == 'Davis, Miles'  # already clean: unchanged
+    assert strip_whitespace_defect('') == ''
+    assert strip_whitespace_defect(None) is None
 
 ################################################################################
 ### rename_case_only

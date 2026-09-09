@@ -69,11 +69,24 @@ def resolve_library_root(dir_path, schema):
     already be the root, a Super-Genre folder, a Genre folder, or anywhere
     further down (an Artist folder, a Grouping folder, an album).
 
-    Walks up from dir_path looking for the first folder -- dir_path itself,
-    or an ancestor -- whose name exactly matches one of schema.super_genres;
+    Walks all the way up to the filesystem root, and uses the outermost
+    (closest to the filesystem root) ancestor -- dir_path itself, or any
+    ancestor -- whose name exactly matches one of schema.super_genres;
     that folder's parent is the root. If no ancestor matches (dir_path is
     already the root, or isn't under a recognized Super-Genre at all),
     dir_path itself is returned, unchanged.
+
+    The walk can't stop at the *first* match it finds: several Super-Genres
+    have an eponymous catch-all Genre inside them (config/library-schema.yml
+    has a "Rock" Genre under the "Rock" Super-Genre, and the same for
+    "Jazz", "Electronic", and "World Music"). Starting from an Artist
+    folder under one of those -- e.g. ".../Rock/Rock/Zevon, Warren" -- the
+    first name match walking upward is the inner "Rock" (the Genre folder),
+    one level too shallow; every folder below it would then be read off by
+    one. The real Super-Genre folder is always the shallowest level in the
+    tree, so it is always the *last* match found once the walk reaches the
+    filesystem root, however many deeper folders coincidentally share its
+    name.
 
     Args:
         dir_path (str): Starting directory, typically --dir.
@@ -83,16 +96,19 @@ def resolve_library_root(dir_path, schema):
         str: The resolved library root, as an absolute path.
     """
     current = os.path.abspath(dir_path)
+    outermost_match = None
     while True:
         # normalize_nfc: a folder name enumerated off an SMB share (or a
         # --dir tab-completed on macOS) can be NFD, while schema keys are
         # NFC; compare in one form.
         if normalize_nfc(os.path.basename(current)) in schema.super_genres:
-            return os.path.dirname(current)
+            outermost_match = current
         parent = os.path.dirname(current)
         if parent == current:
             break
         current = parent
+    if outermost_match is not None:
+        return os.path.dirname(outermost_match)
     return os.path.abspath(dir_path)
 
 

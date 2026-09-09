@@ -176,6 +176,24 @@ def test_resolve_library_root_no_super_genre_ancestor_falls_back_to_dir():
     assert resolve_library_root("/Volumes/SomeOtherDrive/Music", SCHEMA) == \
         "/Volumes/SomeOtherDrive/Music"
 
+def test_resolve_library_root_genre_shares_super_genre_name():
+    # "Rock" is both a Super-Genre and the catch-all Genre inside it
+    # (config/library-schema.yml) -- the walk must not stop at the first,
+    # inner "Rock" it finds, or every folder below reads off by one level.
+    assert resolve_library_root(
+        "/Volumes/TheLibrary/Audio/Lossless/Rock/Rock/Zevon, Warren", SCHEMA,
+    ) == "/Volumes/TheLibrary/Audio/Lossless"
+
+def test_resolve_library_root_genre_shares_super_genre_name_dir_is_the_genre_folder():
+    assert resolve_library_root(
+        "/Volumes/TheLibrary/Audio/Lossless/Rock/Rock", SCHEMA,
+    ) == "/Volumes/TheLibrary/Audio/Lossless"
+
+def test_resolve_library_root_genre_shares_super_genre_name_dir_is_an_album():
+    assert resolve_library_root(
+        "/Volumes/TheLibrary/Audio/Lossless/Jazz/Jazz/Davis, Miles/[1959] Kind of Blue", SCHEMA,
+    ) == "/Volumes/TheLibrary/Audio/Lossless"
+
 ################################################################################
 ### library_scope_depth
 ################################################################################

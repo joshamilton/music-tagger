@@ -161,7 +161,15 @@ def normalize_nfc(value):
 ################################################################################
 
 def get_tag(audio, *keys):
-    """Return the first non-empty tag value for any of the given keys (case-insensitive)."""
+    """
+    Return the first non-empty tag value for any of the given keys
+    (case-insensitive).
+
+    Returned exactly as stored (after NFC normalization only), including
+    any leading or trailing whitespace -- that's a data defect, not
+    something to silently clean up on read; see has_untrimmed_whitespace.
+    A value that is entirely whitespace is treated as absent.
+    """
     if audio.tags is None:
         return None
     lower_map = {k.lower(): k for k in audio.tags.keys()}
@@ -172,17 +180,44 @@ def get_tag(audio, *keys):
         values = audio.tags.get(actual)
         if not values:
             continue
-        value = str(values[0]).strip()
-        if value:
-            return normalize_nfc(value)
+        raw = str(values[0])
+        if raw.strip():
+            return normalize_nfc(raw)
     return None
+
+
+def has_untrimmed_whitespace(value):
+    """
+    True if value is a non-empty string with any leading or trailing
+    whitespace.
+
+    A stray space at the start or end of an ARTIST / ALBUMARTIST / ALBUM
+    value or a folder name is a data defect the tool surfaces; there are
+    no exceptions. See strip_whitespace_defect for the correction.
+    """
+    if not value:
+        return False
+    return value != value.strip()
+
+
+def strip_whitespace_defect(value):
+    """
+    Return value with any leading or trailing whitespace removed -- the
+    write-side counterpart to has_untrimmed_whitespace, and what live mode
+    writes back to a tag or uses to build a corrected folder name.
+    """
+    if not value:
+        return value
+    return value.strip()
 
 
 def get_all_tag_values(audio, *keys):
     """
     Return every value of the first present tag among keys, joined with '; '.
 
-    Each value is stripped and NFC-normalized; empties are dropped. Returns
+    Each value is NFC-normalized but otherwise returned exactly as stored,
+    including any leading or trailing whitespace -- see get_tag. A value
+    that is entirely whitespace is dropped, same as an empty one. Returns
     None if none of the keys are present with a non-empty value. Use this
     for tags that legitimately hold more than one value (e.g. ARTIST);
     get_tag returns only the first value.
@@ -195,7 +230,7 @@ def get_all_tag_values(audio, *keys):
         if actual is None:
             continue
         values = [
-            normalize_nfc(str(value).strip())
+            normalize_nfc(str(value))
             for value in (audio.tags.get(actual) or [])
             if str(value).strip()
         ]

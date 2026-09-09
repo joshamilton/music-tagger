@@ -191,12 +191,13 @@ def test_validate_inputs_allows_popular_for_catalog(setup_directories_and_files)
                      db=str(output_excel.parent / "catalog.db"), prune=False)
     validate_inputs(args)
 
-def test_validate_inputs_standardize_popular_requires_dry_run_or_file_list(setup_directories_and_files):
+def test_validate_inputs_standardize_popular_bare_dir_is_live_mode_valid(setup_directories_and_files):
+    # bare --dir (no --dry-run, no --file-list) is now the live one-pass
+    # rename mode -- not an error, the same as it already is for classical.
     valid_dir, _, _ = setup_directories_and_files
     args = Namespace(command='standardize', library_type='popular',
                      dir=str(valid_dir), file_list=None, dry_run=False, output_file=None)
-    with pytest.raises(ValueError, match="requires --dry-run or --file-list"):
-        validate_inputs(args)
+    validate_inputs(args)
 
 def test_validate_inputs_standardize_popular_dry_run_valid(setup_directories_and_files):
     valid_dir, _, output_excel = setup_directories_and_files
@@ -213,13 +214,52 @@ def test_validate_inputs_standardize_popular_file_list_valid(setup_directories_a
                      dir=str(valid_dir), file_list=str(file_list), dry_run=False, output_file=None)
     validate_inputs(args)
 
-def test_validate_inputs_standardize_classical_unaffected_by_popular_rule(setup_directories_and_files):
-    # Classical's bare --dir live mode (no --dry-run, no --file-list) must
-    # still be allowed -- the "no live mode" rule is popular-only.
+def test_validate_inputs_standardize_classical_bare_dir_live_mode_valid(setup_directories_and_files):
+    # Classical's bare --dir live mode (no --dry-run, no --file-list) is
+    # unaffected by the popular live-mode addition.
     valid_dir, _, _ = setup_directories_and_files
     args = Namespace(command='standardize', library_type='classical',
                      dir=str(valid_dir), file_list=None, dry_run=False, output_file=None)
     validate_inputs(args)
+
+def test_validate_inputs_standardize_scope_file_valid(setup_directories_and_files):
+    valid_dir, _, output_excel = setup_directories_and_files
+    scope_file = output_excel.parent / "scope.csv"
+    scope_file.write_text("type,path,status\n")
+    args = Namespace(command='standardize', library_type='popular',
+                     dir=str(valid_dir), file_list=None, dry_run=False, output_file=None,
+                     scope_file=str(scope_file))
+    validate_inputs(args)
+
+def test_validate_inputs_standardize_scope_file_missing_rejected(setup_directories_and_files):
+    valid_dir, _, _ = setup_directories_and_files
+    args = Namespace(command='standardize', library_type='popular',
+                     dir=str(valid_dir), file_list=None, dry_run=False, output_file=None,
+                     scope_file='/does/not/exist.csv')
+    with pytest.raises(ValueError, match="Invalid or missing --scope-file"):
+        validate_inputs(args)
+
+def test_validate_inputs_standardize_scope_file_requires_popular(setup_directories_and_files):
+    valid_dir, _, output_excel = setup_directories_and_files
+    scope_file = output_excel.parent / "scope.csv"
+    scope_file.write_text("type,path,status\n")
+    args = Namespace(command='standardize', library_type='classical',
+                     dir=str(valid_dir), file_list=None, dry_run=False, output_file=None,
+                     scope_file=str(scope_file))
+    with pytest.raises(ValueError, match="--scope-file supports only"):
+        validate_inputs(args)
+
+def test_validate_inputs_standardize_scope_file_rejects_file_list(setup_directories_and_files):
+    valid_dir, _, output_excel = setup_directories_and_files
+    scope_file = output_excel.parent / "scope.csv"
+    scope_file.write_text("type,path,status\n")
+    file_list = output_excel.parent / "report.csv"
+    file_list.write_text("type,path,status\n")
+    args = Namespace(command='standardize', library_type='popular',
+                     dir=str(valid_dir), file_list=str(file_list), dry_run=False, output_file=None,
+                     scope_file=str(scope_file))
+    with pytest.raises(ValueError, match="Do not combine --scope-file"):
+        validate_inputs(args)
 
 def test_main_requires_library_type(tmp_path, monkeypatch):
     music_dir = tmp_path / "music"
