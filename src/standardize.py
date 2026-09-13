@@ -15,11 +15,18 @@ import logging
 import os
 import re
 import uuid
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, namedtuple
 
 from mutagen.flac import FLAC
 from tqdm import tqdm
 
+from cue_log import plan_cue_log
+from disc_track import (
+    analyze_disc_track,
+    apply_disc_folder_renames,
+    apply_subfolder_deletions,
+    build_disc_track_input,
+)
 from utils import (
     ALBUM_MILESTONE_INTERVAL,
     TRACK_MILESTONE_INTERVAL,
@@ -28,12 +35,14 @@ from utils import (
     find_flac_files,
     get_tag,
     has_untrimmed_whitespace,
+    load_album_list,
+    map_albums,
     parse_disc_number,
-    parse_track_number,
-    rename_case_only,
+    rename_within,
     same_fs_object,
-    track_pad_width,
+    sanitize_path_component,
     walk_with_progress,
+    write_album_list,
 )
 
 logger = logging.getLogger(__name__)
@@ -82,6 +91,15 @@ EMPTY_OBSERVED = {
     'flag_reason': '',
 }
 
+# What a live standardize pass produces besides its on-disk changes:
+#   errors      - messages from failed tag writes / renames
+#   review_rows - the rows a --dry-run over the same albums would still flag
+#                 (nothing the live run managed to fix), in write_rename_csv
+#                 format so the file feeds straight back into --file-list
+#   uniques     - unique Album/Orchestra/Conductor/Soloist sets for the
+#                 companion CSVs written next to the review report
+LiveResult = namedtuple('LiveResult', ['errors', 'review_rows', 'uniques'])
+
 ################################################################################
 ### Discovery helpers
 ################################################################################
@@ -106,34 +124,6 @@ def has_flac_files(directory):
     except OSError:
         return False
     return False
-
-
-def find_cue_log_files(directory):
-    """
-    Return (cues, logs): base filenames of the .cue and .log files directly
-    in directory, matched case-insensitively, each list sorted.
-
-    Args:
-        directory (str): Directory to list.
-
-    Returns:
-        tuple: (list of .cue filenames, list of .log filenames).
-    """
-    cues = []
-    logs = []
-    try:
-        entries = os.listdir(directory)
-    except OSError:
-        return cues, logs
-    for entry in entries:
-        if not os.path.isfile(os.path.join(directory, entry)):
-            continue
-        ext = os.path.splitext(entry)[1].lower()
-        if ext == '.cue':
-            cues.append(entry)
-        elif ext == '.log':
-            logs.append(entry)
-    return sorted(cues), sorted(logs)
 
 
 def find_disc_children(album_path):
@@ -167,12 +157,29 @@ def find_disc_children(album_path):
     return children
 
 
-def is_album_folder(directory):
-    """Album if it has FLACs directly or disc children with audio; never a disc folder."""
+def is_album_folder(directory, filenames=None, dirnames=None):
+    """
+    Album if it has FLACs directly or disc children with audio; never a
+    disc folder.
+
+    filenames / dirnames: when the caller already has the directory's own
+    listing (from os.walk), pass it -- the direct-FLAC test then costs no
+    I/O, and find_disc_children (which does listdirs) is only reached when
+    there are no direct FLACs and a subfolder name looks disc-like.
+    Passing neither keeps the old always-listdir behavior.
+    """
     name = os.path.basename(directory.rstrip(os.sep))
     if parse_disc_number(name) is not None:
         return False
-    return has_flac_files(directory) or bool(find_disc_children(directory))
+
+    if filenames is None:
+        return has_flac_files(directory) or bool(find_disc_children(directory))
+
+    if any(f.lower().endswith('.flac') for f in filenames):
+        return True
+    if dirnames and any(parse_disc_number(d) is not None for d in dirnames):
+        return bool(find_disc_children(directory))
+    return False
 
 
 def find_album_folders(root_dir):
@@ -187,8 +194,10 @@ def find_album_folders(root_dir):
     attempt on an already-moved source ("missing source").
     """
     albums = []
-    for dirpath, dirnames, _ in walk_with_progress(root_dir, desc="Finding albums", unit="folder"):
-        if is_album_folder(dirpath):
+    for dirpath, dirnames, filenames in walk_with_progress(
+        root_dir, desc="Finding albums", unit="folder"
+    ):
+        if is_album_folder(dirpath, filenames, dirnames):
             albums.append(dirpath)
             if len(albums) % ALBUM_MILESTONE_INTERVAL == 0:
                 logger.info(f"Found {len(albums)} album folders so far...")
@@ -205,8 +214,8 @@ def find_album_folders_quiet(root_dir):
     showing one tiny, spammy "Finding albums" bar per call.
     """
     albums = []
-    for dirpath, dirnames, _ in os.walk(root_dir):
-        if is_album_folder(dirpath):
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        if is_album_folder(dirpath, filenames, dirnames):
             albums.append(dirpath)
             dirnames[:] = [d for d in dirnames if parse_disc_number(d) is None]
     return sorted(set(albums))
@@ -321,6 +330,39 @@ def collect_track_tags(album_path):
                 continue
             tracks.append(_read_naming_tags(audio))
     return tracks
+
+
+def collect_track_tags_and_disc_records(album_path):
+    """
+    One read-only walk of album_path returning both:
+      - track_tags: the dicts collect_track_tags returns
+      - disc_records: per-track dicts (full_path, disc_folder, discnumber,
+        tracknumber, file_basename) for disc_track.build_disc_track_input
+
+    Used by build_plan_from_dir so the dry-run opens each FLAC once.
+    """
+    track_tags = []
+    disc_records = []
+    for dirpath, _dirnames, filenames in os.walk(album_path):
+        rel = os.path.relpath(dirpath, album_path)
+        disc_folder = None if rel == os.curdir else rel.split(os.sep)[0]
+        for name in sorted(filenames):
+            if not name.lower().endswith('.flac'):
+                continue
+            path = os.path.join(dirpath, name)
+            try:
+                audio = FLAC(path)
+            except Exception:
+                continue
+            track_tags.append(_read_naming_tags(audio))
+            disc_records.append({
+                'full_path': path,
+                'disc_folder': disc_folder,
+                'discnumber': get_tag(audio, 'DiscNumber') or '',
+                'tracknumber': get_tag(audio, 'TrackNumber', 'tracknumber') or '',
+                'file_basename': name,
+            })
+    return track_tags, disc_records
 
 
 def empty_unique_tag_sets():
@@ -578,12 +620,8 @@ def build_performance_info(orchestra, conductor, soloist):
 
 
 def sanitize_component(text):
-    """Replace path-unsafe characters in a folder name component."""
-    return (
-        text.replace('/', '-')
-        .replace('\\', '-')
-        .replace(':', ' -')
-    )
+    """Replace path-unsafe characters in a folder name component (alias for utils.sanitize_path_component)."""
+    return sanitize_path_component(text)
 
 
 def empty_row(album_path, status, flag_reason='', **chosen):
@@ -743,17 +781,17 @@ def _file_row(directory, original_name, new_name, status, flag_reason):
     return row
 
 
-def cue_log_plan_rows(album_path, track_tags=None):
+def cue_log_plan_rows(album_path, track_tags=None, disc_labels=None):
     """
     Plan rows (type='file') for renaming an album's CUE/LOG files to match
-    its Album tag.
+    its Album tag. Thin adapter over cue_log.plan_cue_log.
 
     Target names:
       - a file in the album folder itself -> "<Album>.cue" / "<Album>.log"
       - a file inside a "Disc N" folder -> "<Album> - Disc N.cue" ...,
         where "Disc N" is that disc folder's canonical name (disc number
         zero-padded to disc_pad_width()).
-    "<Album>" is the Album tag run through sanitize_component.
+    "<Album>" is the Album tag run through utils.sanitize_path_component.
 
     A folder holding more than one .cue (or more than one .log) is flagged
     and its CUE/LOG files are left untouched. If the Album tag cannot be
@@ -762,6 +800,10 @@ def cue_log_plan_rows(album_path, track_tags=None):
     Args:
         album_path (str): Path to the album directory.
         track_tags (list|None): Optional preloaded tag dicts (for tests).
+        disc_labels (dict|None): {current_disc_subfolder: label} override.
+            None (dry-run) computes canonical "Disc N" from
+            disc_pad_width. standardize_album passes a map that uses each
+            disc folder's current name when the album is blocked.
 
     Returns:
         list: CSV rows (planned, skipped, or flagged).
@@ -770,81 +812,84 @@ def cue_log_plan_rows(album_path, track_tags=None):
         track_tags = collect_track_tags(album_path)
 
     title, title_reason = resolve_album_title(track_tags)
+    if disc_labels is None:
+        width = disc_pad_width(album_path)
+        disc_labels = {
+            child_name: f"Disc {str(disc_number).zfill(width)}"
+            for child_name, disc_number in find_disc_children(album_path)
+        }
 
-    # Every place a CUE/LOG can live: the album folder, then each disc folder.
-    locations = [(album_path, None)]
-    width = disc_pad_width(album_path)
-    for child_name, disc_number in find_disc_children(album_path):
-        disc_label = f"Disc {str(disc_number).zfill(width)}"
-        locations.append((os.path.join(album_path, child_name), disc_label))
+    result = plan_cue_log(
+        album_path, title, disc_labels,
+        unresolved_reason=title_reason or "Album tag cannot be resolved",
+    )
 
     rows = []
-    for directory, disc_label in locations:
-        cues, logs = find_cue_log_files(directory)
-        if not cues and not logs:
-            continue
-
-        if title is None:
-            for name in cues + logs:
-                rows.append(_file_row(directory, name, '', 'flagged', title_reason))
-            continue
-
-        for names, ext in ((cues, '.cue'), (logs, '.log')):
-            if not names:
-                continue
-            if len(names) > 1:
-                for name in names:
-                    rows.append(_file_row(
-                        directory, name, '', 'flagged',
-                        f"multiple {ext} files in one folder",
-                    ))
-                continue
-            base = sanitize_component(title)
-            if disc_label is not None:
-                base = f"{base} - {disc_label}"
-            new_name = f"{base}{ext}"
-            original_name = names[0]
-            status = 'skipped' if filenames_match(original_name, new_name) else 'planned'
-            rows.append(_file_row(directory, original_name, new_name, status, ''))
-
+    for directory, name, reason in result.flags:
+        rows.append(_file_row(directory, name, '', 'flagged', reason))
+    for directory, old_name, new_name in result.renames:
+        rows.append(_file_row(directory, old_name, new_name, 'planned', ''))
+    for directory, old_name, new_name in result.already_correct:
+        rows.append(_file_row(directory, old_name, new_name, 'skipped', ''))
     return rows
 
 
-def build_plan_from_dir(root_dir):
+def _plan_one_album(album_path):
+    """
+    Analyze one album for the dry-run plan. Returns (rows, track_tags) --
+    the caller reduces track_tags into the unique-value sets. Never raises.
+    """
+    track_tags, disc_records = collect_track_tags_and_disc_records(album_path)
+
+    disc_result = analyze_disc_track(build_disc_track_input(album_path, disc_records))
+    album_row = analyze_album(album_path, track_tags=track_tags)
+    if disc_result.flag_reasons:
+        album_row['status'] = 'flagged'
+        album_row['flag_reason'] = '; '.join(
+            part for part in [album_row.get('flag_reason', ''), *disc_result.flag_reasons] if part
+        )
+
+    rows = [album_row]
+    rows.extend(cue_log_plan_rows(album_path, track_tags=track_tags))
+    if not disc_result.plan.blocked:
+        for old_name, new_name in disc_result.plan.disc_folder_renames:
+            rows.append({
+                'path': album_path, 'original_name': old_name, 'new_name': new_name,
+                'type': 'disc', 'status': 'planned', **EMPTY_OBSERVED,
+            })
+    return rows, track_tags
+
+
+def build_plan_from_dir(root_dir, jobs=1, albums=None):
     """
     Build full dry-run plan: disc planned rows + album planned/flagged/skipped.
 
-    Discovers albums first, then analyzes each with a progress bar (known total).
+    Discovers albums (unless a list is given), then analyzes each on a
+    thread pool when jobs > 1.
 
     Returns:
         tuple: (rows, unique_tag_sets) where unique_tag_sets has albums,
         orchestras, conductors, and soloists (soloists split on ';').
     """
-    albums = find_album_folders(root_dir)
+    if albums is None:
+        albums = find_album_folders(root_dir)
+
+    results = map_albums(
+        albums, _plan_one_album, jobs=jobs, desc="Analyzing albums",
+        milestone_every=ALBUM_MILESTONE_INTERVAL, milestone_logger=logger,
+    )
+
     rows = []
     uniques = empty_unique_tag_sets()
-    planned_count = 0
-    skipped_count = 0
-    flagged_count = 0
-    for index, album_path in enumerate(tqdm(albums, desc="Analyzing albums", unit="album"), start=1):
-        track_tags = collect_track_tags(album_path)
+    counts = {'planned': 0, 'skipped': 0, 'flagged': 0}
+    for album_rows, track_tags in results:
+        rows.extend(album_rows)
         add_track_tags_to_uniques(track_tags, uniques)
-        rows.extend(disc_plan_rows(album_path))
-        album_row = analyze_album(album_path, track_tags=track_tags)
-        rows.append(album_row)
-        rows.extend(cue_log_plan_rows(album_path, track_tags=track_tags))
-        if album_row['status'] == 'planned':
-            planned_count += 1
-        elif album_row['status'] == 'skipped':
-            skipped_count += 1
-        else:
-            flagged_count += 1
-        if index % ALBUM_MILESTONE_INTERVAL == 0:
-            logger.info(
-                f"Analyzed {index} of {len(albums)} albums: "
-                f"{planned_count} would need renaming, {skipped_count} already correct, "
-                f"{flagged_count} flagged..."
-            )
+        counts[album_rows[0]['status']] = counts.get(album_rows[0]['status'], 0) + 1
+    logger.info(
+        f"Analyzed {len(albums)} album(s): {counts['planned']} would need renaming, "
+        f"{counts['skipped']} already correct, {counts['flagged']} flagged."
+    )
     return rows, uniques
 
 
@@ -1156,46 +1201,38 @@ def _rename_track_file(path, padded_number):
 def _collect_and_normalize_album(album_path):
     """
     Handle every FLAC under album_path with a single open per file. In one
-    walk, open each file, read its naming tags and its track number, and
-    keep the open handle. Then, once the album's track-number pad width is
-    known, normalize each file's Soloists, DiscNumber and TrackNumber tags
-    in place, save once if anything changed, and rename the track file so
-    its leading number matches the padded TrackNumber tag.
+    walk, open each file, read its naming tags and its disc/track numbers,
+    and keep the open handle. Then run disc_track.analyze_disc_track over
+    the collected structure and apply its plan to each open file:
+    normalize the Soloists tag, apply the TRACKNUMBER padding (always) and,
+    when the album is not blocked, the DISCNUMBER set/strip and any
+    per-disc renumber; save once if anything changed; rename the track
+    file to match its final TRACKNUMBER.
 
-    DiscNumber target: on a multi-disc album, the disc-folder number
-    zero-padded to that album's "Disc NN" width; on a single-disc album,
-    None (the tag is stripped). A FLAC directly in a multi-disc album
-    folder (not under any "Disc N") keeps its DiscNumber, with a warning.
-
-    TrackNumber target: the track number zero-padded to this album's widest
-    track number, counting every disc so all discs share one width (the same
-    idea as disc_pad_width for disc folders). A missing or unparseable track
-    number is left untouched.
+    A "blocked" album -- a gap or duplicate in a track sequence, a
+    flattened multi-disc set, loose audio on a multi-disc album, mixed
+    DISCNUMBER within a disc, a non-numeric DISCNUMBER, a non-disc
+    subfolder that holds files to keep -- gets only the TRACKNUMBER
+    padding; a WARNING lists the reasons and the disc folders / DISCNUMBER
+    tags are left for a human (and show in the next --dry-run).
 
     Args:
         album_path (str): Path to the album directory.
 
     Returns:
-        tuple: (track_tags, errors) where track_tags is the list of dicts
-            collect_track_tags returns, and errors is a list of message
-            strings (empty on full success).
+        tuple: (track_tags, errors, disc_result). track_tags is the list
+            of dicts collect_track_tags returns; errors is a list of
+            message strings (empty on full success); disc_result is the
+            disc_track.DiscTrackResult, so standardize_album can apply its
+            folder-level part and surface its flag reasons.
     """
-    children = find_disc_children(album_path)
-    if children:
-        width = disc_pad_width(album_path)
-        disc_targets = {
-            os.path.join(album_path, name): str(number).zfill(width)
-            for name, number in children
-        }
-    else:
-        disc_targets = None
-
-    opened = []          # (path, audio, in_disc_zone, disc_target, track_number)
+    opened = []          # (path, audio)
     track_tags = []
+    records = []         # normalized per-track dicts for build_disc_track_input
     errors = []
     for dirpath, _dirnames, filenames in os.walk(album_path):
-        target = None if disc_targets is None else disc_targets.get(dirpath)
-        in_disc_zone = disc_targets is None or target is not None
+        rel = os.path.relpath(dirpath, album_path)
+        disc_folder = None if rel == os.curdir else rel.split(os.sep)[0]
         for name in sorted(filenames):
             if not name.lower().endswith('.flac'):
                 continue
@@ -1207,24 +1244,32 @@ def _collect_and_normalize_album(album_path):
                 continue
 
             track_tags.append(_read_naming_tags(audio))
-            number = parse_track_number(get_tag(audio, 'TrackNumber', 'tracknumber'))
-            opened.append((path, audio, in_disc_zone, target, number))
+            records.append({
+                'full_path': path,
+                'disc_folder': disc_folder,
+                'discnumber': get_tag(audio, 'DiscNumber') or '',
+                'tracknumber': get_tag(audio, 'TrackNumber', 'tracknumber') or '',
+                'file_basename': name,
+            })
+            opened.append((path, audio))
 
-    track_width = track_pad_width(number for _p, _a, _z, _t, number in opened)
+    disc_result = analyze_disc_track(build_disc_track_input(album_path, records))
+    plan = disc_result.plan
+    if plan.blocked and disc_result.flag_reasons:
+        logger.warning(
+            f"{album_path}: disc/track normalization limited to TRACKNUMBER "
+            f"padding -- {'; '.join(disc_result.flag_reasons)}"
+        )
 
-    for path, audio, in_disc_zone, disc_target, number in opened:
+    for path, audio in opened:
         changed = _stage_soloists_normalization(audio)
-        if in_disc_zone:
-            if _stage_disc_number(audio, disc_target):
-                changed = True
-        else:
-            logger.warning(
-                f"DiscNumber left as-is (FLAC not inside a Disc folder "
-                f"of a multi-disc album): {path}"
-            )
 
-        padded_track = None if number is None else str(number).zfill(track_width)
-        if _stage_track_number(audio, padded_track):
+        file_tags = {} if plan.blocked else dict(plan.tag_targets.get(path, {}))
+        track_target = plan.pad_targets.get(path) or file_tags.get('tracknumber')
+
+        if 'discnumber' in file_tags and _stage_disc_number(audio, file_tags['discnumber']):
+            changed = True
+        if track_target and _stage_track_number(audio, track_target):
             changed = True
 
         if changed:
@@ -1234,24 +1279,29 @@ def _collect_and_normalize_album(album_path):
                 errors.append(f"{path}: failed to save ({e})")
                 continue
 
-        if padded_track is not None:
-            rename_error = _rename_track_file(path, padded_track)
+        if track_target is not None:
+            rename_error = _rename_track_file(path, track_target)
             if rename_error:
                 errors.append(rename_error)
 
-    return track_tags, errors
+    return track_tags, errors, disc_result
 
 
 def standardize_album(album_path):
     """
     Standardize one album with a single open per FLAC file:
 
-      1. open each FLAC once: read naming tags, normalize the Soloists,
-         DiscNumber and TrackNumber tags in place, and rename each track
-         file so its leading number matches the padded TrackNumber tag
+      1. open each FLAC once: read naming tags, normalize the Soloists tag
+         and (via disc_track.analyze_disc_track) the DiscNumber /
+         TrackNumber tags, and rename each track file so its leading
+         number matches its TrackNumber
       2. rename CUE/LOG files to match the Album tag
-      3. rename disc folders to "Disc NN"
-      4. rename the album folder to "[YYYY] Album (performance info)"
+      3. rename disc folders to "Disc N" and delete a non-disc subfolder
+         with no FLAC/CUE/LOG/PDF -- unless the album is blocked (step 1
+         WARNING), in which case they wait for a human
+      4. rename the album folder to "[YYYY] Album (performance info)" --
+         unless the album has a disc/track flag, which makes its row
+         'flagged' and holds the rename too
 
     Steps 2-4 use only the tags read in step 1 (no re-open) and run
     inner-to-outer, so every path stays valid until its own rename.
@@ -1260,22 +1310,61 @@ def standardize_album(album_path):
         album_path (str): Path to the album directory.
 
     Returns:
-        list: Error messages (empty on full success).
+        tuple: (errors, review_rows, track_tags)
+            errors (list): Error messages (empty on full success).
+            review_rows (list): The rows a --dry-run would still flag for
+                this album after the live run -- the flagged album row (it
+                already carries any disc/track blocked reason) and any
+                flagged CUE/LOG row. Empty when the album came out clean.
+            track_tags (list): The album's naming tags, for the caller's
+                unique-value reduction.
     """
-    track_tags, errors = _collect_and_normalize_album(album_path)
+    track_tags, errors, disc_result = _collect_and_normalize_album(album_path)
+    plan = disc_result.plan
+    review_rows = []
 
-    for row in cue_log_plan_rows(album_path, track_tags=track_tags):
+    # A blocked album's disc folders still get their own safe rename below
+    # (padding / trailing-text fixes -- never the ambiguous "combined
+    # disc" case), so the CUE name should use each folder's *post-rename*
+    # name, not its current one.
+    rename_map = dict(plan.disc_folder_renames)
+    cue_labels = (
+        {name: rename_map.get(name, name) for name in disc_result.disc_labels}
+        if plan.blocked else disc_result.disc_labels
+    )
+    for row in cue_log_plan_rows(album_path, track_tags=track_tags, disc_labels=cue_labels):
         if row['status'] == 'planned':
             errors.extend(apply_file_rename(row))
+        elif row['status'] == 'flagged':
+            review_rows.append(row)
 
-    disc_errors, _renamed = apply_disc_renames_for_album(album_path)
-    errors.extend(disc_errors)
+    # Disc-folder renames (padding, or a subtitle/date-range/annotation
+    # stripped) are safe even on a blocked album: plan.disc_folder_renames
+    # never includes a folder whose trailing text might itself be another
+    # disc number ("Disc 1 - 2") -- that sits in plan.manual_subfolders,
+    # untouched either way. Only the non-disc subfolder deletion waits for
+    # whatever else is blocking the album.
+    if plan.disc_folder_renames:
+        for old_name, dropped in plan.removed_disc_text:
+            logger.warning(
+                f"{album_path}: renamed disc folder '{old_name}', dropped text '{dropped}'"
+            )
+        errors.extend(apply_disc_folder_renames(album_path, plan))
+    if not plan.blocked:
+        errors.extend(apply_subfolder_deletions(album_path, plan))
 
     album_row = analyze_album(album_path, track_tags=track_tags)
+    if disc_result.flag_reasons:
+        album_row['status'] = 'flagged'
+        album_row['flag_reason'] = '; '.join(
+            part for part in [album_row.get('flag_reason', ''), *disc_result.flag_reasons] if part
+        )
     if album_row['status'] == 'planned':
         errors.extend(apply_album_rename(album_row))
+    elif album_row['status'] == 'flagged':
+        review_rows.append(album_row)
 
-    return errors
+    return errors, review_rows, track_tags
 
 ################################################################################
 ### Apply renames
@@ -1302,8 +1391,14 @@ def _apply_renames_in_parent(parent, renames):
 
     for r in renames:
         target_path = os.path.join(parent, r['new_name'])
-        if os.path.exists(target_path) and r['new_name'] not in moving_away:
-            return [f"target already exists and is not moving: {target_path}"]
+        if not os.path.exists(target_path) or r['new_name'] in moving_away:
+            continue
+        # On a case-insensitive share, target_path can "exist" only because
+        # it resolves back to this row's own source (e.g. "DIsc 1" -> "Disc
+        # 1") -- that's a case-only rename, not a real collision.
+        if same_fs_object(row_src(r), target_path):
+            continue
+        return [f"target already exists and is not moving: {target_path}"]
 
     temp_mappings = []
     for r in renames:
@@ -1333,36 +1428,14 @@ def _apply_renames_in_parent(parent, renames):
     return errors
 
 
-def _apply_one_rename(row, source_exists):
-    """
-    Apply one rename row. source_exists is os.path.isdir for album/disc
-    folders, os.path.isfile for CUE/LOG files.
-    """
-    src = row_src(row)
-    dest = row_dest(row)
-    if not source_exists(src):
-        return [f"missing source: {src}"]
-    if filenames_match(row['original_name'], row['new_name']):
-        return []
-    if os.path.exists(dest):
-        if not same_fs_object(src, dest):
-            return [f"destination already exists: {dest}"]
-        return rename_case_only(src, dest)
-    try:
-        os.rename(src, dest)
-    except OSError as e:
-        return [f"{src} -> {dest}: {e}"]
-    return []
-
-
 def apply_album_rename(row):
     """Apply a single album folder rename."""
-    return _apply_one_rename(row, os.path.isdir)
+    return rename_within(row['path'], row['original_name'], row['new_name'], is_file=False)
 
 
 def apply_file_rename(row):
     """Apply a single CUE/LOG file rename (row['type'] == 'file')."""
-    return _apply_one_rename(row, os.path.isfile)
+    return rename_within(row['path'], row['original_name'], row['new_name'], is_file=True)
 
 
 def apply_rename_rows(rows):
@@ -1436,44 +1509,83 @@ def apply_disc_renames_for_album(album_path):
     return _apply_renames_in_parent(album_path, to_rename), True
 
 
-def _standardize_albums(albums):
+def _standardize_albums(albums, jobs=1):
     """
-    Run standardize_album over a list of album paths with progress logging.
+    Run standardize_album over a list of album paths with progress logging,
+    on a thread pool when jobs > 1.
 
-    The album paths stay valid throughout: standardize_album renames names
-    inside an album and the album folder itself, never a parent, and album
-    folders are never nested.
+    Each album is an independent unit: standardize_album renames names
+    inside one album and the album folder itself (parent unchanged),
+    never a nested album. Distinct albums in distinct threads do not
+    contend. If two albums resolve to the same album-folder name, whichever
+    rename loses the race is reported as an error, the same outcome the
+    serial run gives whichever comes second.
 
     Returns:
-        list: Error messages (empty on full success).
+        LiveResult: errors, the review rows every album still needs a human
+            for (sorted for a stable file), and the unique tag-value sets.
     """
+    results = map_albums(
+        albums, standardize_album, jobs=jobs, desc="Standardizing albums",
+        milestone_every=ALBUM_MILESTONE_INTERVAL, milestone_logger=logger,
+    )
     errors = []
-    for index, album_path in enumerate(tqdm(albums, desc="Standardizing albums", unit="album"), start=1):
-        errors.extend(standardize_album(album_path))
-        if index % ALBUM_MILESTONE_INTERVAL == 0:
-            logger.info(
-                f"Standardized {index} of {len(albums)} albums "
-                f"({len(errors)} error(s) so far)..."
-            )
-    return errors
+    review_rows = []
+    uniques = empty_unique_tag_sets()
+    for album_errors, album_review_rows, track_tags in results:
+        errors.extend(album_errors)
+        review_rows.extend(album_review_rows)
+        add_track_tags_to_uniques(track_tags, uniques)
+    review_rows.sort(key=lambda r: (r['path'], r['type'], r['original_name']))
+    return LiveResult(errors, review_rows, uniques)
 
 
-def apply_plan_live(root_dir):
+def apply_plan_live(root_dir, jobs=1, albums=None):
     """
-    One-pass live standardize for every album under root_dir. Each album is
-    handled by standardize_album: one open per FLAC to normalize the
-    Soloists and DiscNumber tags, then CUE/LOG, disc-folder, and
-    album-folder renames.
+    One-pass live standardize for every album under root_dir (or the given
+    albums list). Each album is handled by standardize_album: one open per
+    FLAC to normalize the Soloists / DiscNumber / TrackNumber tags, then
+    CUE/LOG, disc-folder, and album-folder renames.
+
+    Returns:
+        LiveResult: see _standardize_albums.
     """
-    return _standardize_albums(find_album_folders(root_dir))
+    if albums is None:
+        albums = find_album_folders(root_dir)
+    return _standardize_albums(albums, jobs=jobs)
 
 
-def apply_plan_live_for_albums(album_paths):
+def apply_plan_live_for_albums(album_paths, jobs=1):
     """
     Live standardize scoped to specific album folders (e.g. retag-touched
     albums). Same per-album work as apply_plan_live.
+
+    Returns:
+        LiveResult: see _standardize_albums.
     """
-    return _standardize_albums(sorted(album_paths))
+    return _standardize_albums(sorted(album_paths), jobs=jobs)
+
+
+def resolve_album_list(args):
+    """
+    The album folder list for a classical --dir run: read from
+    --album-list when given (skipping the ~40-minute discovery walk), else
+    discovered under --dir. Writes the list to --album-list-out when set,
+    so a later run can pass it back as --album-list.
+    """
+    album_list = getattr(args, 'album_list', None)
+    if album_list:
+        albums = load_album_list(album_list)
+        logger.info(
+            f"--album-list {album_list}: {len(albums)} album folder(s); skipping discovery."
+        )
+    else:
+        albums = find_album_folders(args.dir)
+    out = getattr(args, 'album_list_out', None)
+    if out:
+        write_album_list(out, albums)
+        logger.info(f"Wrote {len(albums)} album folder path(s) to {out}.")
+    return albums
 
 ################################################################################
 ### Run
@@ -1549,13 +1661,13 @@ def run(args):
         raise ValueError("Do not combine --dry-run with --file-list; dry-run writes the list.")
     if dry_run and not output_file:
         raise ValueError("--output-file is required when using --dry-run.")
-    if output_file and not dry_run:
-        raise ValueError("--output-file is only valid with --dry-run.")
     if not args.dir and not file_list:
         raise ValueError("You must specify either --dir or --file-list.")
 
+    jobs = getattr(args, 'jobs', 1) or 1
+
     if dry_run:
-        rows, uniques = build_plan_from_dir(args.dir)
+        rows, uniques = build_plan_from_dir(args.dir, jobs=jobs, albums=resolve_album_list(args))
         write_rename_csv(rows, output_file)
         write_unique_tag_lists(uniques, output_file)
         return
@@ -1563,21 +1675,41 @@ def run(args):
     if file_list:
         kind = detect_file_list_kind(file_list)
         if kind == 'rename':
+            if output_file:
+                logger.info("--output-file is ignored when applying a rename plan.")
             rows = read_rename_list(file_list)
             errors = apply_rename_rows(rows)
             label = 'rename'
         else:
             if not args.dir:
                 raise ValueError("Retag --file-list requires --dir.")
+            if not output_file:
+                raise ValueError("--output-file is required when applying a retag map.")
             mappings = load_retag_mappings(file_list)
             if not mappings:
                 logger.info("No retag mappings to apply (empty or unchanged new_* values).")
                 return
             errors, touched_albums = apply_retag_mappings(args.dir, mappings)
-            errors.extend(apply_plan_live_for_albums(touched_albums))
+            result = apply_plan_live_for_albums(touched_albums, jobs=jobs)
+            errors.extend(result.errors)
+            write_rename_csv(result.review_rows, output_file)
+            write_unique_tag_lists(result.uniques, output_file)
+            logger.info(
+                f"{len(result.review_rows)} item(s) need manual review -> "
+                f"{os.path.abspath(output_file)}"
+            )
             label = 'retag'
     else:
-        errors = apply_plan_live(args.dir)
+        if not output_file:
+            raise ValueError("--output-file is required for a live run.")
+        result = apply_plan_live(args.dir, jobs=jobs, albums=resolve_album_list(args))
+        errors = list(result.errors)
+        write_rename_csv(result.review_rows, output_file)
+        write_unique_tag_lists(result.uniques, output_file)
+        logger.info(
+            f"{len(result.review_rows)} item(s) need manual review -> "
+            f"{os.path.abspath(output_file)}"
+        )
         label = 'rename'
 
     if errors:

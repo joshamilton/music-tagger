@@ -182,7 +182,8 @@ def test_validate_inputs_allows_classical_for_classical_only_commands(command, s
     valid_dir, input_excel, output_excel = setup_directories_and_files
     args = Namespace(command=command, library_type='classical',
                      dir=str(valid_dir), excel_in=str(input_excel), excel_out=str(output_excel),
-                     file_list=None, dry_run=False, output_file=None)
+                     file_list=None, dry_run=False,
+                     output_file=str(output_excel.parent / "review.csv"))
     validate_inputs(args)
 
 def test_validate_inputs_allows_popular_for_catalog(setup_directories_and_files):
@@ -192,12 +193,22 @@ def test_validate_inputs_allows_popular_for_catalog(setup_directories_and_files)
     validate_inputs(args)
 
 def test_validate_inputs_standardize_popular_bare_dir_is_live_mode_valid(setup_directories_and_files):
-    # bare --dir (no --dry-run, no --file-list) is now the live one-pass
-    # rename mode -- not an error, the same as it already is for classical.
+    # bare --dir (no --dry-run, no --file-list) is the live one-pass rename
+    # mode -- not an error, the same as it already is for classical. It does
+    # need --output-file for the manual-review report.
+    valid_dir, _, output_excel = setup_directories_and_files
+    args = Namespace(command='standardize', library_type='popular',
+                     dir=str(valid_dir), file_list=None, dry_run=False,
+                     output_file=str(output_excel.parent / "review.csv"))
+    validate_inputs(args)
+
+
+def test_validate_inputs_standardize_live_run_requires_output_file(setup_directories_and_files):
     valid_dir, _, _ = setup_directories_and_files
     args = Namespace(command='standardize', library_type='popular',
                      dir=str(valid_dir), file_list=None, dry_run=False, output_file=None)
-    validate_inputs(args)
+    with pytest.raises(ValueError, match="--output-file is required for a live run"):
+        validate_inputs(args)
 
 def test_validate_inputs_standardize_popular_dry_run_valid(setup_directories_and_files):
     valid_dir, _, output_excel = setup_directories_and_files
@@ -216,10 +227,11 @@ def test_validate_inputs_standardize_popular_file_list_valid(setup_directories_a
 
 def test_validate_inputs_standardize_classical_bare_dir_live_mode_valid(setup_directories_and_files):
     # Classical's bare --dir live mode (no --dry-run, no --file-list) is
-    # unaffected by the popular live-mode addition.
-    valid_dir, _, _ = setup_directories_and_files
+    # valid; it needs --output-file for the manual-review report.
+    valid_dir, _, output_excel = setup_directories_and_files
     args = Namespace(command='standardize', library_type='classical',
-                     dir=str(valid_dir), file_list=None, dry_run=False, output_file=None)
+                     dir=str(valid_dir), file_list=None, dry_run=False,
+                     output_file=str(output_excel.parent / "review.csv"))
     validate_inputs(args)
 
 def test_validate_inputs_standardize_scope_file_valid(setup_directories_and_files):
@@ -227,14 +239,16 @@ def test_validate_inputs_standardize_scope_file_valid(setup_directories_and_file
     scope_file = output_excel.parent / "scope.csv"
     scope_file.write_text("type,path,status\n")
     args = Namespace(command='standardize', library_type='popular',
-                     dir=str(valid_dir), file_list=None, dry_run=False, output_file=None,
+                     dir=str(valid_dir), file_list=None, dry_run=False,
+                     output_file=str(output_excel.parent / "review.csv"),
                      scope_file=str(scope_file))
     validate_inputs(args)
 
 def test_validate_inputs_standardize_scope_file_missing_rejected(setup_directories_and_files):
-    valid_dir, _, _ = setup_directories_and_files
+    valid_dir, _, output_excel = setup_directories_and_files
     args = Namespace(command='standardize', library_type='popular',
-                     dir=str(valid_dir), file_list=None, dry_run=False, output_file=None,
+                     dir=str(valid_dir), file_list=None, dry_run=False,
+                     output_file=str(output_excel.parent / "review.csv"),
                      scope_file='/does/not/exist.csv')
     with pytest.raises(ValueError, match="Invalid or missing --scope-file"):
         validate_inputs(args)
@@ -244,7 +258,8 @@ def test_validate_inputs_standardize_scope_file_requires_popular(setup_directori
     scope_file = output_excel.parent / "scope.csv"
     scope_file.write_text("type,path,status\n")
     args = Namespace(command='standardize', library_type='classical',
-                     dir=str(valid_dir), file_list=None, dry_run=False, output_file=None,
+                     dir=str(valid_dir), file_list=None, dry_run=False,
+                     output_file=str(output_excel.parent / "review.csv"),
                      scope_file=str(scope_file))
     with pytest.raises(ValueError, match="--scope-file supports only"):
         validate_inputs(args)

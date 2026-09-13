@@ -14,9 +14,11 @@ import re
 import sys
 import subprocess
 import tempfile
+import threading
 import unicodedata
 import uuid
 import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
 import mutagen
 import mutagen.flac
@@ -131,6 +133,79 @@ def walk_with_progress(search_dir, desc, unit="folder"):
             pbar.update(1)
             yield dirpath, dirnames, filenames
 
+def map_albums(albums, fn, *, jobs=1, desc="Processing albums", milestone_every=None,
+               milestone_logger=None):
+    """
+    Run fn(album_path) over every album, with a tqdm progress bar and an
+    optional periodic milestone log line, returning the results in
+    completion order.
+
+    The per-album work in standardize is network round trips with an idle
+    CPU, so running the albums on a thread pool overlaps the latency. Each
+    album is an independent unit -- fn touches only paths inside that one
+    album (plus, for a rename, its immediate parent) -- so distinct albums
+    in distinct threads do not contend. fn MUST NOT raise: it returns
+    whatever the caller needs to reduce afterward (typically an object
+    carrying its own error list).
+
+    Args:
+        albums (list): album folder paths.
+        fn (callable): fn(album_path) -> result.
+        jobs (int): worker threads; <= 1 runs serially in the calling
+            thread (keeps tracebacks and --pdb usable).
+        desc (str): progress bar / milestone label.
+        milestone_every (int or None): log a milestone every N completions.
+        milestone_logger (logging.Logger or None): where to log milestones.
+
+    Returns:
+        list: fn's results (completion order when threaded).
+    """
+    total = len(albums)
+
+    def _milestone(done):
+        if milestone_every and milestone_logger and done % milestone_every == 0:
+            milestone_logger.info(f"{desc}: {done} of {total} done...")
+
+    if jobs is None or jobs <= 1:
+        results = []
+        for index, album in enumerate(tqdm(albums, desc=desc, unit="album"), start=1):
+            results.append(fn(album))
+            _milestone(index)
+        return results
+
+    results = []
+    lock = threading.Lock()
+    done = 0
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = [pool.submit(fn, album) for album in albums]
+        for future in tqdm(as_completed(futures), total=total, desc=desc, unit="album"):
+            results.append(future.result())
+            with lock:
+                done += 1
+                current = done
+            _milestone(current)
+    return results
+
+def load_album_list(path):
+    """
+    Read album folder paths (one per line) from a text file written by an
+    earlier run's --album-list-out. Keeps only paths that still exist as
+    directories; returns them sorted and deduplicated. [] if the file
+    cannot be read.
+    """
+    try:
+        with open(path, encoding='utf-8') as handle:
+            lines = [line.strip() for line in handle]
+    except OSError:
+        return []
+    return sorted({line for line in lines if line and os.path.isdir(line)})
+
+def write_album_list(path, albums):
+    """Write album folder paths, one per line, sorted, to path."""
+    with open(path, 'w', encoding='utf-8') as handle:
+        for album in sorted(albums):
+            handle.write(f"{album}\n")
+
 def filenames_match(name_a, name_b):
     """
     Compare two filenames as Unicode text, treating names that differ only by
@@ -155,6 +230,18 @@ def normalize_nfc(value):
     if isinstance(value, str):
         return unicodedata.normalize('NFC', value)
     return value
+
+def sanitize_path_component(text):
+    """
+    Make a tag value safe to use as one path component (a folder or file
+    name): ASCII colon -> ' -', forward and back slash -> '-'.
+
+    The single shared copy of the mapping classical's folder names, the
+    popular album folder name, and CUE/LOG filenames all use. The
+    full-width colon '：' (U+FF1A) is deliberately left alone -- a name
+    still carrying it fails the match and is flagged, in every mode.
+    """
+    return text.replace('/', '-').replace('\\', '-').replace(':', ' -')
 
 ################################################################################
 ### Tag reads
@@ -274,6 +361,101 @@ def album_folder_for_file(file_path):
     if parse_disc_number(os.path.basename(parent)) is not None:
         return os.path.dirname(parent)
     return parent
+
+KEEP_FILE_EXTENSIONS = ('.flac', '.cue', '.log', '.pdf')
+
+def _dir_contains_keep_file(path):
+    """True if path holds a .flac/.cue/.log/.pdf file anywhere inside it."""
+    for _dirpath, _dirnames, filenames in os.walk(path):
+        if any(name.lower().endswith(KEEP_FILE_EXTENSIONS) for name in filenames):
+            return True
+    return False
+
+def scan_album_tree(album_path):
+    """
+    One os.walk of an album folder -- the single listing pass every
+    per-album check draws from, instead of each running its own
+    os.listdir / os.walk.
+
+    Returns:
+        tuple: (flac_files, subfolders, cue_log_by_dir).
+            flac_files (list): (dirpath, filename) for every .flac, in
+                walk order, sorted by name within each directory.
+            subfolders (dict): {immediate-subdir-name: holds_keep_file}.
+                A disc-like subdir (parse_disc_number) is always True; any
+                other is True iff a .flac/.cue/.log/.pdf sits anywhere
+                under it. Every immediate subdir appears, even an empty
+                one.
+            cue_log_by_dir (dict): {dirpath: (cue_names, log_names)} for
+                the album folder itself and each immediate disc-like
+                subfolder -- the only places plan_cue_log looks.
+    """
+    flac_files = []
+    subfolders = {}
+    cue_log_by_dir = {}
+    for dirpath, dirnames, filenames in os.walk(album_path):
+        rel = os.path.relpath(dirpath, album_path)
+        is_album_root = rel == os.curdir
+        is_immediate = (not is_album_root) and (os.sep not in rel)
+        top = None if is_album_root else rel.split(os.sep)[0]
+
+        if is_album_root:
+            for name in dirnames:
+                subfolders[name] = parse_disc_number(name) is not None
+
+        cues, logs, holds_keep = [], [], False
+        for name in sorted(filenames):
+            low = name.lower()
+            if low.endswith('.flac'):
+                flac_files.append((dirpath, name))
+                holds_keep = True
+            elif low.endswith('.cue'):
+                cues.append(name)
+                holds_keep = True
+            elif low.endswith('.log'):
+                logs.append(name)
+                holds_keep = True
+            elif low.endswith('.pdf'):
+                holds_keep = True
+
+        if top is not None and holds_keep:
+            subfolders[top] = True
+        if is_album_root or (is_immediate and parse_disc_number(rel) is not None):
+            cue_log_by_dir[dirpath] = (cues, logs)
+
+    return flac_files, subfolders, cue_log_by_dir
+
+def album_subfolder_keepmap(album_path):
+    """
+    Map each immediate subdirectory of an album folder to whether it holds
+    a keep-list file (FLAC, CUE, LOG, or PDF) anywhere inside it.
+
+    A disc folder (parse_disc_number matches its name) always holds FLACs
+    and is never a deletion candidate, so it maps to True without a walk.
+    Only the non-disc subfolders are actually walked -- so live mode can
+    tell an "Artwork" folder it may delete from a "Bonus" folder holding
+    audio it must not. Returns {} if album_path cannot be listed.
+
+    Args:
+        album_path (str): Path to an album directory.
+
+    Returns:
+        dict: {subfolder_name: bool}.
+    """
+    result = {}
+    try:
+        entries = sorted(os.listdir(album_path))
+    except OSError:
+        return result
+    for name in entries:
+        path = os.path.join(album_path, name)
+        if not os.path.isdir(path):
+            continue
+        if parse_disc_number(name) is not None:
+            result[name] = True
+        else:
+            result[name] = _dir_contains_keep_file(path)
+    return result
 
 def parse_track_number(value):
     """
@@ -558,5 +740,73 @@ def rename_case_only(src, dest):
             os.rename(temp_path, src)
         except OSError:
             pass
+        return [f"{src} -> {dest}: {e}"]
+    return []
+
+
+def find_cue_log_files(directory):
+    """
+    Return (cues, logs): base filenames of the .cue and .log files directly
+    in directory, matched case-insensitively, each list sorted.
+
+    Args:
+        directory (str): Directory to list.
+
+    Returns:
+        tuple: (list of .cue filenames, list of .log filenames).
+    """
+    cues = []
+    logs = []
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        return cues, logs
+    for entry in entries:
+        if not os.path.isfile(os.path.join(directory, entry)):
+            continue
+        ext = os.path.splitext(entry)[1].lower()
+        if ext == '.cue':
+            cues.append(entry)
+        elif ext == '.log':
+            logs.append(entry)
+    return sorted(cues), sorted(logs)
+
+
+def rename_within(directory, old_name, new_name, is_file):
+    """
+    Rename one entry inside directory from old_name to new_name, with the
+    same collision handling standardize's folder/file renames use:
+
+    - missing source -> reported, nothing done
+    - old_name and new_name are the same once NFC-normalized -> no-op
+    - destination exists as the same filesystem object (a case-only or
+      normalization-only change on a share that folds them) -> two-phase
+      rename via rename_case_only
+    - destination exists as a different object -> reported, nothing done
+    - otherwise -> os.rename
+
+    Args:
+        directory (str): Folder both names live in.
+        old_name (str): Current entry name.
+        new_name (str): Target entry name.
+        is_file (bool): True to require a file at the source, False a dir.
+
+    Returns:
+        list: error message strings (empty on success / no-op).
+    """
+    src = os.path.join(directory, old_name)
+    dest = os.path.join(directory, new_name)
+    exists = os.path.isfile if is_file else os.path.isdir
+    if not exists(src):
+        return [f"missing source: {src}"]
+    if filenames_match(old_name, new_name):
+        return []
+    if os.path.exists(dest):
+        if not same_fs_object(src, dest):
+            return [f"destination already exists: {dest}"]
+        return rename_case_only(src, dest)
+    try:
+        os.rename(src, dest)
+    except OSError as e:
         return [f"{src} -> {dest}: {e}"]
     return []

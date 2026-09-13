@@ -43,6 +43,7 @@ from src.standardize_popular import (
     is_four_digit_year,
     map_album_colons,
     new_album_path,
+    process_album_live,
     read_popular_file_list,
     read_scoped_album_paths,
     record_album_key,
@@ -79,6 +80,24 @@ def _make_album(tmp_path, rel_dir, filenames):
     return [album_dir / name for name in filenames]
 
 
+def _genre_audios(tracks, **genre_audio_kwargs):
+    """
+    Build a path -> _genre_audio dict for one album's track files, writing
+    each file and giving each a TRACKNUMBER equal to its 1-based position
+    (padded to the album's track count). Use this instead of a shared
+    return_value / hand-rolled loop so the disc/track check sees a valid
+    1..N TRACKNUMBER sequence and doesn't flag the album.
+    """
+    width = len(str(len(tracks)))
+    audios = {}
+    for index, path in enumerate(tracks, start=1):
+        path.write_text("dummy")
+        audios[str(path)] = _genre_audio(
+            tracknumber=str(index).zfill(width), **genre_audio_kwargs
+        )
+    return audios
+
+
 def _tracks(genres, artists=None, album_artists=None, dates=None, albums=None):
     """
     Build a track_tags list (collect_album_tracks' shape) from parallel
@@ -98,7 +117,11 @@ def _tracks(genres, artists=None, album_artists=None, dates=None, albums=None):
     ]
 
 
-def _genre_audio(genre, artist='Davis, Miles', album_artist=None, date=None, album=None):
+def _genre_audio(genre, artist='Davis, Miles', album_artist=None, date=None, album=None,
+                 discnumber=None, tracknumber='1'):
+    # tracknumber defaults to '1' so a single-track fixture passes the
+    # disc/track check; multi-track fixtures pass explicit values (or use
+    # _genre_audios, which numbers them 1..N).
     tags = {'GENRE': [genre], 'ARTIST': [artist]}
     if album_artist is not None:
         tags['ALBUMARTIST'] = [album_artist]
@@ -106,6 +129,10 @@ def _genre_audio(genre, artist='Davis, Miles', album_artist=None, date=None, alb
         tags['DATE'] = [date]
     if album is not None:
         tags['ALBUM'] = [album]
+    if discnumber is not None:
+        tags['DISCNUMBER'] = [discnumber]
+    if tracknumber is not None:
+        tags['TRACKNUMBER'] = [tracknumber]
     return FakeAudio(tags)
 
 
@@ -125,6 +152,10 @@ class _RetagAudio:
             self.tags = {}
 
     def __setitem__(self, key, value):
+        # mutagen VComment keys are case-insensitive: setting one replaces
+        # any existing case variant.
+        for existing in [k for k in self.tags if k.lower() == key.lower() and k != key]:
+            del self.tags[existing]
         self.tags[key] = list(value) if isinstance(value, list) else [value]
 
     def __delitem__(self, key):
@@ -838,13 +869,17 @@ def test_collect_album_tracks_reads_tags_per_track_missing_as_empty(tmp_path, mo
     }
     mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
 
-    sample_path, track_tags = collect_album_tracks(str(album))
+    sample_path, track_tags, _scan = collect_album_tracks(str(album))
 
     assert sample_path == str(tagged)
     assert track_tags == [
         {'genre': 'Bebop', 'artist': 'Davis, Miles; Coltrane, John',
-         'album_artist': 'Davis, Miles', 'date': '1959', 'album': 'Kind of Blue'},
-        {'genre': '', 'artist': '', 'album_artist': '', 'date': '', 'album': ''},
+         'album_artist': 'Davis, Miles', 'date': '1959', 'album': 'Kind of Blue',
+         'discnumber': '', 'tracknumber': '', 'disc_folder': None,
+         'file_basename': '01.flac', 'full_path': str(tagged)},
+        {'genre': '', 'artist': '', 'album_artist': '', 'date': '', 'album': '',
+         'discnumber': '', 'tracknumber': '', 'disc_folder': None,
+         'file_basename': '02.flac', 'full_path': str(untagged)},
     ]
 
 def test_collect_album_tracks_reads_album_artist_alias_key(tmp_path, mocker):
@@ -857,7 +892,7 @@ def test_collect_album_tracks_reads_album_artist_alias_key(tmp_path, mocker):
         return_value=FakeAudio({'GENRE': ['Bebop'], 'ARTIST': ['x'], 'ALBUM ARTIST': ['Various Artists']}),
     )
 
-    _, track_tags = collect_album_tracks(str(album))
+    _, track_tags, _scan = collect_album_tracks(str(album))
 
     assert track_tags[0]['album_artist'] == 'Various Artists'
 
@@ -876,19 +911,21 @@ def test_collect_album_tracks_unreadable_file_is_skipped_not_counted(tmp_path, m
 
     mocker.patch('src.standardize_popular.FLAC', side_effect=fake_flac)
 
-    sample_path, track_tags = collect_album_tracks(str(album))
+    sample_path, track_tags, _scan = collect_album_tracks(str(album))
 
     # the unreadable file still counts as the sample path candidate order
     # (it's a plain filename check, no FLAC() call), but contributes no
     # record since it couldn't be opened
     assert sample_path == str(good)
     assert track_tags == [
-        {'genre': 'Bebop', 'artist': 'Davis, Miles', 'album_artist': '', 'date': '', 'album': ''},
+        {'genre': 'Bebop', 'artist': 'Davis, Miles', 'album_artist': '', 'date': '', 'album': '',
+         'discnumber': '', 'tracknumber': '', 'disc_folder': None,
+         'file_basename': '01.flac', 'full_path': str(good)},
     ]
 
 def test_collect_album_tracks_no_flac_files_returns_none_sample():
     album_with_no_tracks = "/nonexistent/Album"
-    assert collect_album_tracks(album_with_no_tracks) == (None, [])
+    assert collect_album_tracks(album_with_no_tracks)[:2] == (None, [])
 
 ################################################################################
 ### find_genre_folder_problems
@@ -1110,6 +1147,21 @@ def test_record_album_key_skips_when_identity_or_key_is_none():
 ### build_popular_report / write_popular_report / run_dry_run (e2e)
 ################################################################################
 
+def test_build_popular_report_jobs_gt_1_produces_the_same_rows(tmp_path, mocker):
+    root = tmp_path / "lib"
+    audios = {}
+    for artist, album in (("Davis, Miles", "A"), ("Silver, Horace", "B"), ("Monk, Thelonious", "C")):
+        tracks = _make_album(root, f"Jazz/Bebop/{artist}/[1958] {album}", ["01.flac", "02.flac"])
+        audios.update(_genre_audios(tracks, genre='Bebop', artist=artist, date='1958', album=album))
+    mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
+
+    def key_rows(jobs):
+        rows = build_popular_report(str(root), str(root), SCHEMA, jobs=jobs)
+        return sorted((r['type'], r['path'], r['status'], r['flag_reason']) for r in rows)
+
+    assert key_rows(1) == key_rows(4)
+
+
 def test_build_popular_report_classifies_albums_and_folders(tmp_path, mocker):
     root = tmp_path / "lib"
 
@@ -1126,18 +1178,10 @@ def test_build_popular_report_classifies_albums_and_folders(tmp_path, mocker):
     # matches its DATE/ALBUM tags, so the artist and ALBUM-naming checks add
     # no rows here -- this test is about GENRE and Grouping.
     audios = {}
-    for path in skipped_tracks:
-        path.write_text("dummy")
-        audios[str(path)] = _genre_audio('Bebop', artist='Davis, Miles', date='1949', album='A')
-    for path in grouping_tracks:
-        path.write_text("dummy")
-        audios[str(path)] = _genre_audio('Bebop', artist='Coltrane, John', date='1957', album='E')
-    for path in wrong_super_tracks:
-        path.write_text("dummy")
-        audios[str(path)] = _genre_audio('Bebop', artist='Silver, Horace', date='1958', album='B')
-    for path in wrong_folder_tracks:
-        path.write_text("dummy")
-        audios[str(path)] = _genre_audio('Dixieland Jazz', artist='Parker, Charlie', date='1945', album='C')
+    audios.update(_genre_audios(skipped_tracks, genre='Bebop', artist='Davis, Miles', date='1949', album='A'))
+    audios.update(_genre_audios(grouping_tracks, genre='Bebop', artist='Coltrane, John', date='1957', album='E'))
+    audios.update(_genre_audios(wrong_super_tracks, genre='Bebop', artist='Silver, Horace', date='1958', album='B'))
+    audios.update(_genre_audios(wrong_folder_tracks, genre='Dixieland Jazz', artist='Parker, Charlie', date='1945', album='C'))
     for path in missing_tag_tracks:
         path.write_text("dummy")
         audios[str(path)] = FakeAudio({'ARTIST': ['Monk, Thelonious']})  # GENRE/DATE/ALBUM missing
@@ -1231,12 +1275,7 @@ def test_build_popular_report_no_artist_flag_when_colon_folder_matches_slash_tag
     # canonical_artist_name folds both sides, so the identity matches and
     # nothing about the album is flagged.
     album = _make_album(root, "Rock/Hard Rock/AC:DC/[1980] Back in Black", ["01.flac", "02.flac"])
-    audios = {
-        str(album[0]): _genre_audio('Hard Rock', artist='AC/DC', date='1980', album='Back in Black'),
-        str(album[1]): _genre_audio('Hard Rock', artist='AC/DC', date='1980', album='Back in Black'),
-    }
-    for path in album:
-        path.write_text("dummy")
+    audios = _genre_audios(album, genre='Hard Rock', artist='AC/DC', date='1980', album='Back in Black')
     mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
 
     rows = build_popular_report(str(root), str(root), SCHEMA)
@@ -1282,8 +1321,8 @@ def test_build_popular_report_plans_a_naming_only_rename(tmp_path, mocker):
     for path in tracks:
         path.write_text("dummy")
     audios = {
-        str(tracks[0]): _genre_audio('Bebop', date='1949', album='Birth of the Cool'),
-        str(tracks[1]): _genre_audio('Bebop', date='1950', album='Birth of the Cool'),
+        str(tracks[0]): _genre_audio('Bebop', date='1949', album='Birth of the Cool', tracknumber='1'),
+        str(tracks[1]): _genre_audio('Bebop', date='1950', album='Birth of the Cool', tracknumber='2'),
     }
     mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
 
@@ -1298,6 +1337,90 @@ def test_build_popular_report_plans_a_naming_only_rename(tmp_path, mocker):
     assert album_row['new_path'] == str(
         root / "Jazz" / "Bebop" / "Davis, Miles" / "[1949] Birth of the Cool"
     )
+
+
+def test_build_popular_report_flags_disc_track_problems_and_fills_columns(tmp_path, mocker):
+    root = tmp_path / "lib"
+    # a two-disc album: disc folders are misnamed with trailing text, the
+    # DISCNUMBER tags carry a "N/total" form, and disc 2 continues the
+    # track numbering instead of restarting at 1.
+    disc1 = _make_album(
+        root, "Jazz/Bebop/Davis, Miles/[1965] Live/Disc 1 - Chicago",
+        ["01.flac", "02.flac"],
+    )
+    disc2 = _make_album(
+        root, "Jazz/Bebop/Davis, Miles/[1965] Live/Disc 2 - New York",
+        ["03.flac", "04.flac"],
+    )
+    for path in disc1 + disc2:
+        path.write_text("dummy")
+    audios = {
+        str(disc1[0]): _genre_audio('Bebop', date='1965', album='Live', discnumber='1/2', tracknumber='01'),
+        str(disc1[1]): _genre_audio('Bebop', date='1965', album='Live', discnumber='1/2', tracknumber='02'),
+        str(disc2[0]): _genre_audio('Bebop', date='1965', album='Live', discnumber='2/2', tracknumber='03'),
+        str(disc2[1]): _genre_audio('Bebop', date='1965', album='Live', discnumber='2/2', tracknumber='04'),
+    }
+    mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
+
+    rows = build_popular_report(str(root), str(root), SCHEMA)
+    album_row = next(r for r in rows if r['type'] == 'album')
+
+    assert album_row['status'] == 'flagged'
+    assert 'extra text' in album_row['flag_reason']            # disc subtitles
+    assert "'/total' will be dropped" in album_row['flag_reason']  # "1/2"
+    assert 'continuing across discs' in album_row['flag_reason']          # disc 2: 3,4
+    assert album_row['discnumber_observed'] == '1/2; 2/2'
+    assert album_row['tracknumber_observed'] == '01; 02; 03; 04'
+    assert album_row['new_path'] == ''
+
+
+def test_build_popular_report_omits_a_padding_only_album(tmp_path, mocker, caplog):
+    root = tmp_path / "lib"
+    tracks = _make_album(root, "Jazz/Bebop/Davis, Miles/[1959] Kind of Blue",
+                         [f"{n}.flac" for n in range(1, 11)])
+    audios = {}
+    for n, path in enumerate(tracks, start=1):
+        path.write_text("dummy")
+        audios[str(path)] = _genre_audio('Bebop', date='1959', album='Kind of Blue',
+                                         tracknumber=str(n))  # unpadded, width 2
+    mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
+
+    import logging
+    with caplog.at_level(logging.INFO, logger='src.standardize_popular'):
+        rows = build_popular_report(str(root), str(root), SCHEMA)
+
+    # the only problem is track-number padding -> the album is 'skipped'
+    # (run_dry_run then leaves it out of the written report), not 'flagged'
+    album_row = next(r for r in rows if r['type'] == 'album')
+    assert album_row['status'] == 'skipped'
+    assert album_row['flag_reason'] == ''
+    assert any('unpadded track numbers' in m for m in caplog.messages)
+
+
+def test_build_popular_report_flags_a_multi_cue_folder(tmp_path, mocker):
+    root = tmp_path / "lib"
+    album = root / "Jazz/Bebop/Davis, Miles/[1959] Kind of Blue"
+    tracks = _make_album(root, str(album.relative_to(root)), ["01.flac", "02.flac"])
+    for path in tracks:
+        path.write_text("dummy")
+    (album / "FLAC - Image.cue").write_text("x")
+    (album / "WAV - Image.cue").write_text("x")
+    audios = {
+        str(tracks[0]): _genre_audio('Bebop', date='1959', album='Kind of Blue', tracknumber='1'),
+        str(tracks[1]): _genre_audio('Bebop', date='1959', album='Kind of Blue', tracknumber='2'),
+    }
+    mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
+
+    rows = build_popular_report(str(root), str(root), SCHEMA)
+    album_row = next(r for r in rows if r['type'] == 'album')
+
+    assert album_row['status'] == 'flagged'
+    # reason leads, then the comma-joined sorted file names -- one entry for
+    # the folder, so the flag_reason column sorts with related flags adjacent
+    assert (
+        'multiple .cue files in one folder -- rename by hand: '
+        'FLAC - Image.cue, WAV - Image.cue'
+    ) in album_row['flag_reason']
 
 
 def test_build_popular_report_emits_album_collision_keyed_on_albumartist(tmp_path, mocker):
@@ -2140,8 +2263,8 @@ def test_artist_retag_dry_run_apply_dry_run_is_idempotent(tmp_path, mocker):
     tags = {'GENRE': ['Bebop'], 'ARTIST': ['Miles Davis'],
             'DATE': ['1959'], 'ALBUM': ['Kind of Blue']}
     audios = {
-        str(f1): _RetagAudio(dict(tags)),
-        str(f2): _RetagAudio(dict(tags)),
+        str(f1): _RetagAudio(dict(tags, TRACKNUMBER=['1'])),
+        str(f2): _RetagAudio(dict(tags, TRACKNUMBER=['2'])),
     }
     mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
     out = tmp_path / "report.csv"
@@ -2179,8 +2302,8 @@ def test_naming_only_rename_dry_run_apply_dry_run_is_idempotent(tmp_path, mocker
     f1.write_text("x")
     f2.write_text("x")
     audios = {
-        str(f1): _genre_audio('Bebop', date='1971', album='Into the Purple Valley'),
-        str(f2): _genre_audio('Bebop', date='1971', album='Into the Purple Valley'),
+        str(f1): _genre_audio('Bebop', date='1971', album='Into the Purple Valley', tracknumber='1'),
+        str(f2): _genre_audio('Bebop', date='1971', album='Into the Purple Valley', tracknumber='2'),
     }
     mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
     out = tmp_path / "report.csv"
@@ -2202,8 +2325,8 @@ def test_naming_only_rename_dry_run_apply_dry_run_is_idempotent(tmp_path, mocker
 
     # 3. a fresh dry-run is now clean -- the album is filed correctly
     audios = {
-        str(new_path / "01.flac"): _genre_audio('Bebop', date='1971', album='Into the Purple Valley'),
-        str(new_path / "02.flac"): _genre_audio('Bebop', date='1971', album='Into the Purple Valley'),
+        str(new_path / "01.flac"): _genre_audio('Bebop', date='1971', album='Into the Purple Valley', tracknumber='1'),
+        str(new_path / "02.flac"): _genre_audio('Bebop', date='1971', album='Into the Purple Valley', tracknumber='2'),
     }
     mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
     run_dry_run(Namespace(dry_run=True, file_list=None, dir=str(root), output_file=str(out)))
@@ -2341,17 +2464,208 @@ def test_run_live_renames_naming_only_album(tmp_path, mocker):
     tracks = _make_album(root, str(album.relative_to(root)), ["01.flac", "02.flac"])
     for path in tracks:
         path.write_text("dummy")
-    audios = {
-        str(path): _genre_audio('Bebop', date='1971', album='Into the Purple Valley')
-        for path in tracks
-    }
+    audios = _genre_audios(tracks, genre='Bebop', date='1971', album='Into the Purple Valley')
     mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
 
-    run_live(Namespace(dir=str(root)))
+    run_live(Namespace(dir=str(root), output_file=str(tmp_path / "review.csv")))
 
     new_path = root / "Jazz" / "Bebop" / "Davis, Miles" / "[1971] Into the Purple Valley"
     assert new_path.is_dir()
     assert not album.exists()
+
+def test_run_live_pads_track_numbers_and_deletes_artwork_folder(tmp_path, mocker):
+    root = tmp_path / "lib"
+    album = root / "Jazz" / "Bebop" / "Davis, Miles" / "[1959] Kind of Blue"
+    # 10 tracks, unpadded filenames and TRACKNUMBER tags -> album width 2.
+    names = [f"{n} - Track {n}.flac" for n in range(1, 11)]
+    tracks = _make_album(root, str(album.relative_to(root)), names)
+    audios = {}
+    for n, path in enumerate(tracks, start=1):
+        path.write_text("dummy")
+        audios[str(path)] = _RetagAudio({
+            'GENRE': ['Bebop'], 'ARTIST': ['Davis, Miles'], 'DATE': ['1959'],
+            'ALBUM': ['Kind of Blue'], 'TRACKNUMBER': [str(n)],
+        })
+    art = album / "Artwork"
+    art.mkdir()
+    (art / "front.jpg").write_text("img")
+
+    def flac(path):
+        if path in audios:
+            return audios[path]
+        # a track file the disc/track pass already renamed -- the report
+        # re-walk sees the new name; return a clean stand-in.
+        return _RetagAudio({'GENRE': ['Bebop'], 'ARTIST': ['Davis, Miles'],
+                            'DATE': ['1959'], 'ALBUM': ['Kind of Blue'], 'TRACKNUMBER': ['1']})
+
+    mocker.patch('src.standardize_popular.FLAC', side_effect=flac)
+    mocker.patch('disc_track.FLAC', side_effect=flac)
+
+    run_live(Namespace(dir=str(root), output_file=str(tmp_path / "review.csv")))
+
+    assert (album / "01 - Track 1.flac").is_file()
+    assert (album / "09 - Track 9.flac").is_file()
+    assert (album / "10 - Track 10.flac").is_file()
+    t0 = audios[str(tracks[0])].tags
+    assert next(v for k, v in t0.items() if k.lower() == 'tracknumber') == ['01']
+    assert not art.exists()
+
+
+def test_run_live_jobs_gt_1_pads_every_album(tmp_path, mocker):
+    root = tmp_path / "lib"
+    audios = {}
+    albums = []
+    for letter in "ABCDE":
+        album = root / "Jazz" / "Bebop" / "Davis, Miles" / f"[1959] {letter}"
+        albums.append(album)
+        names = [f"{n} - T{n}.flac" for n in range(1, 11)]  # width 2
+        tracks = _make_album(root, str(album.relative_to(root)), names)
+        for n, path in enumerate(tracks, start=1):
+            path.write_text("dummy")
+            audios[str(path)] = _RetagAudio({
+                'GENRE': ['Bebop'], 'ARTIST': ['Davis, Miles'], 'DATE': ['1959'],
+                'ALBUM': [letter], 'TRACKNUMBER': [str(n)],
+            })
+
+    def flac(path):
+        return audios.get(path) or _RetagAudio({
+            'GENRE': ['Bebop'], 'ARTIST': ['Davis, Miles'], 'DATE': ['1959'],
+            'ALBUM': ['?'], 'TRACKNUMBER': ['1'],
+        })
+    mocker.patch('src.standardize_popular.FLAC', side_effect=flac)
+    mocker.patch('disc_track.FLAC', side_effect=flac)
+
+    run_live(Namespace(dir=str(root), jobs=4, output_file=str(tmp_path / "review.csv")))
+
+    for album in albums:
+        assert (album / "01 - T1.flac").is_file()
+        assert (album / "10 - T10.flac").is_file()
+
+
+def test_process_album_live_one_open_per_flac_for_trim_plus_pad(tmp_path, mocker):
+    root = tmp_path / "lib"
+    album = root / "Jazz" / "Bebop" / "Davis, Miles" / "[1959] Kind of Blue"
+    names = [f"{n} - T{n}.flac" for n in range(1, 11)]  # width 2 -> padding needed
+    tracks = _make_album(root, str(album.relative_to(root)), names)
+    audios = {}
+    for n, path in enumerate(tracks, start=1):
+        path.write_text("dummy")
+        audios[str(path)] = _RetagAudio({
+            'GENRE': ['Bebop'], 'ARTIST': ['Davis, Miles'], 'DATE': ['1959'],
+            'ALBUM': ['Kind of Blue '],  # trailing-space defect -> trim
+            'TRACKNUMBER': [str(n)],
+        })
+    flac_mock = mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
+
+    result = process_album_live(str(album), str(root), SCHEMA)
+
+    assert result['errors'] == []
+    assert flac_mock.call_count == 10          # one open per FLAC -- trim + pad together
+    assert audios[str(tracks[0])].tags['ALBUM'] == ['Kind of Blue']
+    assert next(v for k, v in audios[str(tracks[0])].tags.items()
+                if k.lower() == 'tracknumber') == ['01']
+    assert (album / "01 - T1.flac").is_file()
+    assert audios[str(tracks[0])].saved == 1   # one save per changed file
+
+
+def test_process_album_live_blocked_album_still_renames_disc_folders(tmp_path, mocker):
+    # A gap in Disc 1's track numbers blocks the album (TRACKNUMBER padding
+    # is the only tag work that still happens), but a plain padding-mismatch
+    # disc-folder rename never depends on resolving that gap.
+    root = tmp_path / "lib"
+    album = root / "Jazz" / "Bebop" / "Davis, Miles" / "[1990] Box"
+    d1 = album / "Disc 01"
+    d2 = album / "Disc 02"
+    audios = {}
+    for disc, disc_no, nums in (
+        (d1, "1", (1, 3, 4, 5)),  # gap at 2 -> blocked
+        (d2, "2", (1, 2)),
+    ):
+        disc.mkdir(parents=True)
+        for n in nums:
+            path = disc / f"{n} - T{n}.flac"
+            path.write_text("dummy")
+            audios[str(path)] = _genre_audio(
+                'Bebop', date='1990', album='Box', discnumber=disc_no, tracknumber=str(n),
+            )
+    mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
+
+    result = process_album_live(str(album), str(root), SCHEMA)
+
+    assert result['errors'] == []
+    assert (album / "Disc 1").is_dir()
+    assert (album / "Disc 2").is_dir()
+    assert not d1.exists()
+
+
+def test_process_album_live_blocked_album_leaves_ambiguous_disc_folder(tmp_path, mocker):
+    # "Disc 1 - 2" could itself name a second disc -- never safe to rename,
+    # blocked or not.
+    root = tmp_path / "lib"
+    album = root / "Jazz" / "Bebop" / "Davis, Miles" / "[1990] Box"
+    d1 = album / "Disc 1 - 2"
+    d2 = album / "Disc 3"
+    audios = {}
+    for disc, disc_no, nums in (
+        (d1, "1", (1, 3, 4, 5)),  # gap at 2 -> blocked
+        (d2, "3", (1, 2)),
+    ):
+        disc.mkdir(parents=True)
+        for n in nums:
+            path = disc / f"{n} - T{n}.flac"
+            path.write_text("dummy")
+            audios[str(path)] = _genre_audio(
+                'Bebop', date='1990', album='Box', discnumber=disc_no, tracknumber=str(n),
+            )
+    mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
+
+    result = process_album_live(str(album), str(root), SCHEMA)
+
+    assert result['errors'] == []
+    assert d1.is_dir()
+    assert d2.is_dir()
+
+
+def test_run_live_renames_cue_log_and_leaves_multi_cue_folder(tmp_path, mocker):
+    root = tmp_path / "lib"
+    album = root / "Rock" / "Hard Rock" / "AC-DC" / "[1978] If You Want Blood"
+    d1 = album / "Disc 01"
+    d2 = album / "Disc 02"
+    tracks = (
+        _make_album(root, str(d1.relative_to(root)), ["01.flac"])
+        + _make_album(root, str(d2.relative_to(root)), ["01.flac"])
+    )
+    audios = {}
+    for path, disc in zip(tracks, ("1", "2")):
+        path.write_text("dummy")
+        audios[str(path)] = _RetagAudio({
+            'GENRE': ['Hard Rock'], 'ARTIST': ['AC-DC'], 'DATE': ['1978'],
+            'ALBUM': ['If You Want Blood'], 'DISCNUMBER': [disc], 'TRACKNUMBER': ['1'],
+        })
+    # album-folder CUE to rename; a two-.log folder to leave alone
+    (album / "rip.cue").write_text("x")
+    (d1 / "CDImage.cue").write_text("x")
+    (album / "a.log").write_text("x")
+    (album / "b.log").write_text("x")
+
+    def flac(path):
+        return audios.get(path) or _RetagAudio({
+            'GENRE': ['Hard Rock'], 'ARTIST': ['AC-DC'], 'DATE': ['1978'],
+            'ALBUM': ['If You Want Blood'], 'TRACKNUMBER': ['1'],
+        })
+    mocker.patch('src.standardize_popular.FLAC', side_effect=flac)
+    mocker.patch('disc_track.FLAC', side_effect=flac)
+
+    run_live(Namespace(dir=str(root), output_file=str(tmp_path / "review.csv")))
+
+    # 2-disc album -> width 1 -> "Disc 1" / "Disc 2"; CUEs follow
+    assert (album / "Disc 1" / "If You Want Blood - Disc 1.cue").is_file()
+    assert (album / "If You Want Blood.cue").is_file()
+    assert not (album / "rip.cue").exists()
+    # the two .log files are left untouched
+    assert (album / "a.log").is_file()
+    assert (album / "b.log").is_file()
+
 
 def test_run_live_chains_album_whitespace_cleanup_into_a_rename_in_the_same_run(tmp_path, mocker):
     # ALBUM has a trailing-space defect, which today blocks deriving a
@@ -2365,10 +2679,10 @@ def test_run_live_chains_album_whitespace_cleanup_into_a_rename_in_the_same_run(
     tracks = _make_album(root, str(album.relative_to(root)), ["01.flac"])
     tracks[0].write_text("dummy")
     audio = _RetagAudio({'GENRE': ['Bebop'], 'ARTIST': ['Davis, Miles'],
-                         'DATE': ['1959'], 'ALBUM': ['Kind of Blue ']})
+                         'DATE': ['1959'], 'ALBUM': ['Kind of Blue '], 'TRACKNUMBER': ['1']})
     mocker.patch('src.standardize_popular.FLAC', return_value=audio)
 
-    run_live(Namespace(dir=str(root)))
+    run_live(Namespace(dir=str(root), output_file=str(tmp_path / "review.csv")))
 
     assert audio.tags['ALBUM'] == ['Kind of Blue']
     new_path = root / "Jazz" / "Bebop" / "Davis, Miles" / "[1959] Kind of Blue"
@@ -2386,7 +2700,7 @@ def test_run_live_skips_a_rename_combined_with_a_genre_move(tmp_path, mocker):
     mocker.patch('src.standardize_popular.FLAC',
                  return_value=_genre_audio('Cool Jazz', date='1971', album='Into the Purple Valley'))
 
-    run_live(Namespace(dir=str(root)))
+    run_live(Namespace(dir=str(root), output_file=str(tmp_path / "review.csv")))
 
     assert album.is_dir()
 
@@ -2412,7 +2726,7 @@ def test_run_live_skips_two_different_sources_that_collide_on_one_destination(tm
     mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
 
     with caplog.at_level(logging.WARNING, logger='src.standardize_popular'):
-        run_live(Namespace(dir=str(root)))  # should not raise
+        run_live(Namespace(dir=str(root), output_file=str(tmp_path / "review.csv")))  # should not raise
 
     assert album_a.is_dir()
     assert album_b.is_dir()
@@ -2430,7 +2744,7 @@ def test_run_live_skips_a_flagged_album(tmp_path, mocker):
         path.write_text("dummy")
     mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
 
-    run_live(Namespace(dir=str(root)))
+    run_live(Namespace(dir=str(root), output_file=str(tmp_path / "review.csv")))
 
     assert album.is_dir()
 
@@ -2442,7 +2756,7 @@ def test_run_live_skips_an_already_conformant_album(tmp_path, mocker):
     mocker.patch('src.standardize_popular.FLAC',
                  return_value=_genre_audio('Bebop', date='1959', album='Kind of Blue'))
 
-    run_live(Namespace(dir=str(root)))
+    run_live(Namespace(dir=str(root), output_file=str(tmp_path / "review.csv")))
 
     # status was 'skipped' -- nothing to do, and nothing should have moved
     assert album.is_dir()
@@ -2456,7 +2770,7 @@ def test_run_live_ignores_non_album_row_types(tmp_path, mocker):
     mocker.patch('src.standardize_popular.FLAC',
                  return_value=_genre_audio('Bebop', date='1959', album='Kind of Blue'))
 
-    run_live(Namespace(dir=str(root)))  # should not raise or touch the folder
+    run_live(Namespace(dir=str(root), output_file=str(tmp_path / "review.csv")))  # should not raise or touch the folder
 
     assert album.is_dir()
 
@@ -2478,7 +2792,7 @@ def test_run_live_renames_multiple_eligible_albums(tmp_path, mocker):
     }
     mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
 
-    run_live(Namespace(dir=str(root)))
+    run_live(Namespace(dir=str(root), output_file=str(tmp_path / "review.csv")))
 
     assert (root / "Jazz" / "Bebop" / "Davis, Miles" / "[1971] Into the Purple Valley").is_dir()
     assert (root / "Jazz" / "Bebop" / "Coltrane, John" / "[1965] A Love Supreme").is_dir()
@@ -2500,7 +2814,7 @@ def test_run_live_skips_a_destination_that_already_exists(tmp_path, mocker, capl
     dest.mkdir(parents=True)
 
     with caplog.at_level(logging.WARNING, logger='src.standardize_popular'):
-        run_live(Namespace(dir=str(root)))  # should not raise
+        run_live(Namespace(dir=str(root), output_file=str(tmp_path / "review.csv")))  # should not raise
 
     assert album.is_dir()  # left in place, not moved into the existing folder
     assert dest.is_dir()
@@ -2517,11 +2831,83 @@ def test_run_live_raises_runtime_error_on_apply_failure(tmp_path, mocker):
                  return_value=["some unexpected apply failure"])
 
     with pytest.raises(RuntimeError, match="live-rename error"):
-        run_live(Namespace(dir=str(root)))
+        run_live(Namespace(dir=str(root), output_file=str(tmp_path / "review.csv")))
 
 def test_run_live_rejects_missing_scope_file():
     with pytest.raises(ValueError, match="--scope-file not found"):
-        run_live(Namespace(dir='/lib', scope_file='/does/not/exist.csv'))
+        run_live(Namespace(dir='/lib', scope_file='/does/not/exist.csv', output_file='out.csv'))
+
+def test_run_live_requires_output_file():
+    with pytest.raises(ValueError, match="--output-file is required for a live run"):
+        run_live(Namespace(dir='/lib', output_file=None))
+
+def test_run_live_review_report_lists_leftovers_not_fixes(tmp_path, mocker):
+    root = tmp_path / "lib"
+    # 1. already conformant -> not in the report
+    clean = root / "Jazz" / "Bebop" / "Davis, Miles" / "[1959] Kind of Blue"
+    # 2. needs a genre move (live never does these) -> in the report, planned
+    genre_move = root / "Jazz" / "Bebop" / "Coltrane, John" / "[1965] A Love Supreme"
+    # 3. naming-only rename (live applies it) -> not in the report
+    renamed = root / "Jazz" / "Bebop" / "Monk, Thelonious" / "[1957a] Brilliant Corners"
+    for rel in (clean, genre_move, renamed):
+        _make_album(root, str(rel.relative_to(root)), ["01.flac"])[0].write_text("dummy")
+    audios = {
+        str(clean / "01.flac"): _genre_audio('Bebop', artist='Davis, Miles',
+                                             date='1959', album='Kind of Blue'),
+        str(genre_move / "01.flac"): _genre_audio('Cool Jazz', artist='Coltrane, John',
+                                                  date='1965', album='A Love Supreme'),
+        str(renamed / "01.flac"): _genre_audio('Bebop', artist='Monk, Thelonious',
+                                               date='1957', album='Brilliant Corners'),
+    }
+    mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
+
+    out = tmp_path / "review.csv"
+    run_live(Namespace(dir=str(root), output_file=str(out)))
+
+    with open(out, encoding='utf-8-sig') as f:
+        rows = list(csv.DictReader(f))
+    album_rows = [r for r in rows if r['type'] == 'album']
+    assert len(album_rows) == 1
+    assert album_rows[0]['path'] == str(genre_move)
+    assert album_rows[0]['status'] == 'planned'
+    # the naming-only rename was applied, not reported
+    assert (root / "Jazz" / "Bebop" / "Monk, Thelonious" / "[1957] Brilliant Corners").is_dir()
+
+def test_run_live_review_report_includes_a_contested_rename(tmp_path, mocker, caplog):
+    root = tmp_path / "lib"
+    album_a = root / "Jazz" / "Bebop" / "Davis, Miles" / "[1982] Waves"
+    album_b = root / "Jazz" / "Bebop" / "Davis, Miles" / "[1983] Seven Waves"
+    _make_album(root, str(album_a.relative_to(root)), ["01.flac"])[0].write_text("dummy")
+    _make_album(root, str(album_b.relative_to(root)), ["01.flac"])[0].write_text("dummy")
+    audios = {
+        str(album_a / "01.flac"): _genre_audio('Bebop', date='1982', album='Seven Waves'),
+        str(album_b / "01.flac"): _genre_audio('Bebop', date='1982', album='Seven Waves'),
+    }
+    mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
+
+    out = tmp_path / "review.csv"
+    with caplog.at_level(logging.WARNING, logger='src.standardize_popular'):
+        run_live(Namespace(dir=str(root), output_file=str(out)))
+
+    with open(out, encoding='utf-8-sig') as f:
+        rows = list(csv.DictReader(f))
+    contested = [r for r in rows if r['type'] == 'album' and r['status'] == 'planned']
+    assert {r['path'] for r in contested} == {str(album_a), str(album_b)}
+    assert album_a.is_dir() and album_b.is_dir()
+
+def test_run_live_review_report_is_header_only_when_nothing_to_review(tmp_path, mocker):
+    root = tmp_path / "lib"
+    album = root / "Jazz" / "Bebop" / "Davis, Miles" / "[1959] Kind of Blue"
+    _make_album(root, str(album.relative_to(root)), ["01.flac"])[0].write_text("dummy")
+    mocker.patch('src.standardize_popular.FLAC',
+                 return_value=_genre_audio('Bebop', date='1959', album='Kind of Blue'))
+
+    out = tmp_path / "review.csv"
+    run_live(Namespace(dir=str(root), output_file=str(out)))
+
+    with open(out, encoding='utf-8-sig') as f:
+        rows = list(csv.DictReader(f))
+    assert rows == []
 
 def test_run_live_with_scope_file_only_renames_scoped_album(tmp_path, mocker):
     root = tmp_path / "lib"
@@ -2543,7 +2929,7 @@ def test_run_live_with_scope_file_only_renames_scoped_album(tmp_path, mocker):
     scope_file = tmp_path / "scope.csv"
     _write_report(scope_file, [{'type': 'album', 'path': str(in_scope), 'status': 'flagged'}])
 
-    run_live(Namespace(dir=str(root), scope_file=str(scope_file)))
+    run_live(Namespace(dir=str(root), scope_file=str(scope_file), output_file=str(tmp_path / "review.csv")))
 
     assert (root / "Jazz" / "Bebop" / "Davis, Miles" / "[1971] Into the Purple Valley").is_dir()
     assert not in_scope.exists()

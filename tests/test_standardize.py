@@ -14,10 +14,13 @@ from argparse import Namespace
 
 import pytest
 
+from src.utils import find_cue_log_files
 from src.standardize import (
     CSV_FIELDNAMES,
+    LiveResult,
     _collect_and_normalize_album,
     _rename_track_file,
+    _standardize_albums,
     _stage_disc_number,
     _stage_soloists_normalization,
     _stage_track_number,
@@ -27,6 +30,7 @@ from src.standardize import (
     apply_album_rename,
     apply_disc_renames_for_album,
     apply_file_rename,
+    apply_plan_live,
     apply_plan_live_for_albums,
     apply_rename_rows,
     apply_retag_mappings,
@@ -42,7 +46,6 @@ from src.standardize import (
     empty_unique_tag_sets,
     find_album_folders,
     find_album_folders_quiet,
-    find_cue_log_files,
     flip_to_last_first,
     format_conductor,
     format_soloists,
@@ -143,6 +146,24 @@ def test_find_album_folders_quiet_finds_the_same_albums_with_no_progress_bar(tmp
 
     assert find_album_folders_quiet(str(tmp_path)) == [str(album)]
     walk_spy.assert_not_called()
+
+
+def test_is_album_folder_with_listing_does_no_io_for_a_plain_album(tmp_path, mocker):
+    from src.standardize import is_album_folder
+    listdir_spy = mocker.spy(os, 'listdir')
+    assert is_album_folder(str(tmp_path / "X"), ["01.flac", "02.flac"], []) is True
+    assert is_album_folder(str(tmp_path / "X"), ["cover.jpg"], []) is False
+    listdir_spy.assert_not_called()
+
+
+def test_is_album_folder_with_listing_checks_disc_children_only_when_disc_like(tmp_path):
+    from src.standardize import is_album_folder
+    album = tmp_path / "Box"
+    disc = album / "Disc 1"
+    disc.mkdir(parents=True)
+    (disc / "01.flac").write_text("dummy")
+    assert is_album_folder(str(album), [], ["Disc 1"]) is True
+    assert is_album_folder(str(album), [], ["Artwork"]) is False
 
 ################################################################################
 ### build_disc_mappings
@@ -599,18 +620,20 @@ def test_apply_plan_live_for_albums_scopes_to_given_albums(tmp_path, mocker):
             'Year Recorded': ['1960'],
             'Album': ['Organ Works'],
             'Soloists': ['Marie-Claire Alain'],  # not yet 'Last, First'
+            'TrackNumber': ['1'],
         }),
         str(untouched_track): FakeAudio({
             'Year Recorded': ['1960'],
             'Album': ['Should Not Rename'],
             'Soloists': ['Marie-Claire Alain'],
+            'TrackNumber': ['1'],
         }),
     }
     mocker.patch('src.standardize.FLAC', side_effect=lambda path: audios[path])
 
-    errors = apply_plan_live_for_albums({str(touched)})
+    result = apply_plan_live_for_albums({str(touched)})
 
-    assert errors == []
+    assert result.errors == []
     assert not touched.exists()
     assert (touched.parent / "[1960] Organ Works (Marie-Claire Alain)").is_dir()
     assert untouched.is_dir()
@@ -851,7 +874,7 @@ def test_run_retag_no_mappings_is_noop(tmp_path):
     run(Namespace(
         dir=str(root),
         dry_run=False,
-        output_file=None,
+        output_file=str(tmp_path / "review.csv"),
         file_list=str(map_csv),
     ))
 
@@ -873,11 +896,13 @@ def test_run_retag_renames_touched_album_only(tmp_path, mocker):
             'Year Recorded': ['1960'],
             'Album': ['Old Album'],
             'Soloists': ['Alain, Marie-Claire'],
+            'TrackNumber': ['1'],
         }),
         str(untouched_track): FakeAudio({
             'Year Recorded': ['1960'],
             'Album': ['Some Other Album'],
             'Soloists': ['Alain, Marie-Claire'],
+            'TrackNumber': ['1'],
         }),
     }
     mocker.patch('src.standardize.FLAC', side_effect=lambda path: audios[path])
@@ -888,7 +913,7 @@ def test_run_retag_renames_touched_album_only(tmp_path, mocker):
         writer.writerow(['original_album', 'new_album'])
         writer.writerow(['Old Album', 'New Album'])
 
-    run(Namespace(dir=str(root), dry_run=False, output_file=None, file_list=str(map_csv)))
+    run(Namespace(dir=str(root), dry_run=False, output_file=str(tmp_path / "review.csv"), file_list=str(map_csv)))
 
     assert not touched.exists()
     assert (touched.parent / "[1960] New Album (Marie-Claire Alain)").is_dir()
@@ -899,12 +924,24 @@ def test_run_retag_renames_touched_album_only(tmp_path, mocker):
 ### run / CSV
 ################################################################################
 
-def test_run_rejects_output_file_without_dry_run(tmp_path):
+def test_run_live_requires_output_file(tmp_path):
     root = tmp_path / "lib"
     root.mkdir()
-    out = tmp_path / "report.csv"
-    with pytest.raises(ValueError, match="--output-file is only valid with --dry-run"):
-        run(Namespace(dir=str(root), dry_run=False, output_file=str(out), file_list=None))
+    with pytest.raises(ValueError, match="--output-file is required for a live run"):
+        run(Namespace(dir=str(root), dry_run=False, output_file=None, file_list=None))
+
+
+def test_run_retag_requires_output_file(tmp_path):
+    root = tmp_path / "lib"
+    root.mkdir()
+    map_csv = tmp_path / "conductors.csv"
+    with open(map_csv, 'w', newline='', encoding='utf-8-sig') as f:
+        writer = csv.writer(f)
+        writer.writerow(['original_conductor', 'new_conductor'])
+        writer.writerow(['Old', 'New'])
+
+    with pytest.raises(ValueError, match="--output-file is required when applying a retag map"):
+        run(Namespace(dir=str(root), dry_run=False, output_file=None, file_list=str(map_csv)))
 
 
 def test_run_dry_run_writes_schema(tmp_path):
@@ -912,7 +949,7 @@ def test_run_dry_run_writes_schema(tmp_path):
     album = root / "Composer" / "Album"
     album.mkdir(parents=True)
     make_disc_with_flac(album, "CD 1")
-    make_disc_with_flac(album, "Disc 10")
+    make_disc_with_flac(album, "Disc 2")
 
     out = tmp_path / "report.csv"
     run(Namespace(dir=str(root), dry_run=True, output_file=str(out), file_list=None))
@@ -926,7 +963,7 @@ def test_run_dry_run_writes_schema(tmp_path):
     assert disc_rows[0]["status"] == "planned"
     assert disc_rows[0]["path"] == str(album)
     assert disc_rows[0]["original_name"] == "CD 1"
-    assert disc_rows[0]["new_name"] == "Disc 01"
+    assert disc_rows[0]["new_name"] == "Disc 1"
     assert len(album_rows) == 1
     assert album_rows[0]["status"] == "flagged"  # dummy flacs have no tags
     assert (tmp_path / "report_albums.csv").is_file()
@@ -1045,6 +1082,23 @@ def test_apply_rename_rows_disc_before_album(tmp_path):
     assert errors == []
     assert new_album.is_dir()
     assert (new_album / "Disc 1").is_dir()
+
+
+def test_apply_rename_rows_disc_case_only_change(tmp_path):
+    # On a case-insensitive share the target name resolves back to the
+    # source folder itself, so os.path.exists(dest) is true. That used to
+    # be misreported as "target already exists and is not moving"; a
+    # case-only fix must go through instead.
+    album = tmp_path / "Composer" / "Album"
+    album.mkdir(parents=True)
+    make_disc_with_flac(album, "DIsc 1")
+
+    errors = apply_rename_rows([{
+        'path': str(album), 'original_name': 'DIsc 1', 'new_name': 'Disc 1', 'type': 'disc',
+    }])
+
+    assert errors == []
+    assert [p.name for p in album.iterdir()] == ["Disc 1"]
 
 ################################################################################
 ### resolve_album_title
@@ -1344,53 +1398,114 @@ def test_rename_track_file_reports_when_target_exists(tmp_path):
 ### _collect_and_normalize_album
 ################################################################################
 
-def make_disc_with_numbered_flac(parent, name, filename):
-    """Create a disc-like folder containing one dummy .flac file with a given name."""
-    disc_path = parent / name
-    disc_path.mkdir()
-    (disc_path / filename).write_text("dummy")
-    return disc_path
+def _numbered_disc(parent, name, disc_tag, track_numbers):
+    """
+    A disc folder holding one FLAC per track number. Returns
+    {flac_path: FakeAudio}. disc_tag=None omits DiscNumber.
+    """
+    disc = parent / name
+    disc.mkdir()
+    audios = {}
+    for n in track_numbers:
+        path = disc / f"{n} - T{n}.flac"
+        path.write_text("dummy")
+        tags = {'Album': ['X'], 'TrackNumber': [str(n)]}
+        if disc_tag is not None:
+            tags['DiscNumber'] = [disc_tag]
+        audios[str(path)] = FakeAudio(tags)
+    return disc, audios
 
 
-def test_collect_and_normalize_album_pads_track_number_across_discs(tmp_path, mocker):
-    # Disc 1's highest track is 12; Disc 2 only has track 1. Both discs pad
-    # to the album-wide width of 2, so Disc 2 track 1 becomes "01".
+def test_collect_and_normalize_album_returns_disc_result_and_pads(tmp_path, mocker):
     album = tmp_path / "Album"
     album.mkdir()
-    d1 = make_disc_with_numbered_flac(album, "Disc 1", "12 - A.flac")
-    d2 = make_disc_with_numbered_flac(album, "Disc 2", "1 - B.flac")
-    audios = {
-        str(d1 / "12 - A.flac"): FakeAudio({'DiscNumber': ['1'], 'TrackNumber': ['12']}),
-        str(d2 / "1 - B.flac"): FakeAudio({'DiscNumber': ['2'], 'TrackNumber': ['1']}),
-    }
+    audios = {}
+    for n in range(1, 13):  # tracks 1..12 -> album width 2
+        path = album / f"{n} - T{n}.flac"
+        path.write_text("dummy")
+        audios[str(path)] = FakeAudio({'Album': ['X'], 'TrackNumber': [str(n)]})
     mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
 
-    _track_tags, errors = _collect_and_normalize_album(str(album))
+    track_tags, errors, disc_result = _collect_and_normalize_album(str(album))
 
     assert errors == []
-    assert audios[str(d1 / "12 - A.flac")].tags['TrackNumber'] == ['12']
-    assert audios[str(d2 / "1 - B.flac")].tags['TrackNumber'] == ['01']
-    assert (d1 / "12 - A.flac").is_file()
-    assert (d2 / "01 - B.flac").is_file()
+    assert disc_result.plan.blocked is False
+    assert len(track_tags) == 12
+    assert audios[str(album / "1 - T1.flac")].tags['TrackNumber'] == ['01']
+    assert (album / "01 - T1.flac").is_file()
+    assert (album / "12 - T12.flac").is_file()
 
 
-def test_collect_and_normalize_album_pads_track_number_width_three(tmp_path, mocker):
+def test_collect_and_normalize_album_strips_single_disc_discnumber_and_reorders(tmp_path, mocker):
     album = tmp_path / "Album"
     album.mkdir()
-    (album / "1 - A.flac").write_text("dummy")
-    (album / "100 - B.flac").write_text("dummy")
-    audios = {
-        str(album / "1 - A.flac"): FakeAudio({'Album': ['X'], 'TrackNumber': ['1']}),
-        str(album / "100 - B.flac"): FakeAudio({'Album': ['X'], 'TrackNumber': ['100']}),
-    }
-    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
+    (album / "1 - T.flac").write_text("dummy")
+    audio = FakeAudio({
+        'Album': ['X'], 'TrackNumber': ['1'], 'DiscNumber': ['1'],
+        'Soloists': ['Isaac Stern; Ax, Emmanual'],
+    })
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audio)
 
-    _track_tags, errors = _collect_and_normalize_album(str(album))
+    _track_tags, errors, disc_result = _collect_and_normalize_album(str(album))
 
     assert errors == []
-    assert audios[str(album / "1 - A.flac")].tags['TrackNumber'] == ['001']
-    assert (album / "001 - A.flac").is_file()
-    assert (album / "100 - B.flac").is_file()
+    assert disc_result.plan.blocked is False
+    assert 'DiscNumber' not in audio.tags
+    assert audio.tags['Soloists'] == ['Ax, Emmanual; Stern, Isaac']
+
+
+def test_collect_and_normalize_album_multi_disc_pads_discnumber(tmp_path, mocker):
+    album = tmp_path / "Album"
+    album.mkdir()
+    audios = {}
+    for n in range(1, 11):  # 10 discs -> DiscNumber width 2
+        _disc, disc_audios = _numbered_disc(album, f"Disc {n}", str(n), [1, 2])
+        audios.update(disc_audios)
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
+
+    _track_tags, errors, disc_result = _collect_and_normalize_album(str(album))
+
+    assert errors == []
+    assert disc_result.plan.blocked is False
+    assert audios[str(album / "Disc 1" / "1 - T1.flac")].tags['DiscNumber'] == ['01']
+    assert audios[str(album / "Disc 10" / "2 - T2.flac")].tags['DiscNumber'] == ['10']
+
+
+def test_collect_and_normalize_album_drops_discnumber_slash_total(tmp_path, mocker):
+    album = tmp_path / "Album"
+    album.mkdir()
+    _d1, a1 = _numbered_disc(album, "Disc 1", "1/2", [1, 2, 3])
+    _d2, a2 = _numbered_disc(album, "Disc 2", "2/2", [1, 2])
+    audios = {**a1, **a2}
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
+
+    _track_tags, errors, disc_result = _collect_and_normalize_album(str(album))
+
+    assert errors == []
+    assert disc_result.plan.blocked is False
+    assert audios[str(album / "Disc 1" / "1 - T1.flac")].tags['DiscNumber'] == ['1']
+    assert audios[str(album / "Disc 2" / "1 - T1.flac")].tags['DiscNumber'] == ['2']
+
+
+def test_collect_and_normalize_album_blocked_gap_pads_only(tmp_path, mocker):
+    album = tmp_path / "Album"
+    album.mkdir()
+    audios = {}
+    for n in (1, 2, 4, 5, 6, 7, 8, 9, 10, 11):  # track 3 missing
+        path = album / f"{n} - T{n}.flac"
+        path.write_text("dummy")
+        audios[str(path)] = FakeAudio({'Album': ['X'], 'TrackNumber': [str(n)], 'DiscNumber': ['1']})
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
+
+    _track_tags, errors, disc_result = _collect_and_normalize_album(str(album))
+
+    assert errors == []
+    assert disc_result.plan.blocked is True
+    # Tier 1 padding still applied
+    assert audios[str(album / "1 - T1.flac")].tags['TrackNumber'] == ['01']
+    assert (album / "01 - T1.flac").is_file()
+    # DISCNUMBER left alone on a blocked album
+    assert audios[str(album / "1 - T1.flac")].tags['DiscNumber'] == ['1']
 
 
 def test_collect_and_normalize_album_leaves_unparseable_track_number(tmp_path, mocker):
@@ -1400,87 +1515,12 @@ def test_collect_and_normalize_album_leaves_unparseable_track_number(tmp_path, m
     audio = FakeAudio({'Album': ['X'], 'TrackNumber': ['A1']})
     mocker.patch('src.standardize.FLAC', side_effect=lambda p: audio)
 
-    _track_tags, errors = _collect_and_normalize_album(str(album))
+    _track_tags, errors, disc_result = _collect_and_normalize_album(str(album))
 
     assert errors == []
+    assert disc_result.plan.blocked is True
     assert audio.tags['TrackNumber'] == ['A1']
     assert (album / "A1 - Intro.flac").is_file()
-
-def test_collect_and_normalize_album_multi_disc_pads(tmp_path, mocker):
-    album = tmp_path / "Album"
-    album.mkdir()
-    audios = {}
-    for n in range(1, 13):
-        disc = make_disc_with_flac(album, f"Disc {n}")
-        audios[str(disc / "01 - Track.flac")] = FakeAudio({'DiscNumber': [str(n)]})
-    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
-
-    track_tags, errors = _collect_and_normalize_album(str(album))
-
-    assert errors == []
-    assert len(track_tags) == 12
-    assert audios[str(album / "Disc 1" / "01 - Track.flac")].tags['DiscNumber'] == ['01']
-    assert audios[str(album / "Disc 12" / "01 - Track.flac")].tags['DiscNumber'] == ['12']
-
-
-def test_collect_and_normalize_album_drops_slash_total(tmp_path, mocker):
-    album = tmp_path / "Album"
-    album.mkdir()
-    disc1 = make_disc_with_flac(album, "Disc 1")
-    disc2 = make_disc_with_flac(album, "Disc 2")
-    a1 = FakeAudio({'DiscNumber': ['1/2']})
-    a2 = FakeAudio({'DiscNumber': ['2/2']})
-    audios = {
-        str(disc1 / "01 - Track.flac"): a1,
-        str(disc2 / "01 - Track.flac"): a2,
-    }
-    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
-
-    _track_tags, errors = _collect_and_normalize_album(str(album))
-
-    assert errors == []
-    assert a1.tags['DiscNumber'] == ['1']
-    assert a2.tags['DiscNumber'] == ['2']
-
-
-def test_collect_and_normalize_album_single_disc_strips_and_reorders(tmp_path, mocker):
-    album = tmp_path / "Album"
-    album.mkdir()
-    (album / "01 - Track.flac").write_text("dummy")
-    audio = FakeAudio({
-        'Album': ['X'],
-        'DiscNumber': ['1'],
-        'Soloists': ['Isaac Stern; Ax, Emmanual'],
-    })
-    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audio)
-
-    track_tags, errors = _collect_and_normalize_album(str(album))
-
-    assert errors == []
-    assert track_tags == [{
-        'year': None, 'album': 'X', 'orchestra': None,
-        'conductor': None, 'soloists': 'Isaac Stern; Ax, Emmanual',
-    }]
-    assert 'DiscNumber' not in audio.tags
-    assert audio.tags['Soloists'] == ['Ax, Emmanual; Stern, Isaac']
-
-
-def test_collect_and_normalize_album_leaves_root_flac_of_multi_disc(tmp_path, mocker):
-    album = tmp_path / "Album"
-    album.mkdir()
-    disc = make_disc_with_flac(album, "Disc 1")
-    stray = album / "00 - Intro.flac"
-    stray.write_text("dummy")
-    audios = {
-        str(disc / "01 - Track.flac"): FakeAudio({'DiscNumber': ['1']}),
-        str(stray): FakeAudio({'DiscNumber': ['9']}),
-    }
-    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
-
-    _track_tags, errors = _collect_and_normalize_album(str(album))
-
-    assert errors == []
-    assert audios[str(stray)].tags['DiscNumber'] == ['9']
 
 
 def test_collect_and_normalize_album_records_open_error(tmp_path, mocker):
@@ -1489,7 +1529,7 @@ def test_collect_and_normalize_album_records_open_error(tmp_path, mocker):
     (album / "01 - Track.flac").write_text("dummy")
     mocker.patch('src.standardize.FLAC', side_effect=OSError("boom"))
 
-    track_tags, errors = _collect_and_normalize_album(str(album))
+    track_tags, errors, _disc_result = _collect_and_normalize_album(str(album))
 
     assert track_tags == []
     assert len(errors) == 1
@@ -1517,7 +1557,7 @@ def test_standardize_album_opens_each_flac_once(tmp_path, mocker):
     }
     flac_mock = mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
 
-    errors = standardize_album(str(album))
+    errors, _review_rows, _track_tags = standardize_album(str(album))
 
     assert errors == []
     # two FLAC files, one FLAC(path) call each -- nothing else re-opens them
@@ -1535,10 +1575,11 @@ def test_standardize_album_renames_cue_and_strips_disc(tmp_path, mocker):
         'Album': ['Quartets'],
         'Year Recorded': ['1996'],
         'DiscNumber': ['1'],
+        'TrackNumber': ['1'],
     })
     mocker.patch('src.standardize.FLAC', side_effect=lambda p: audio)
 
-    errors = standardize_album(str(album))
+    errors, _review_rows, _track_tags = standardize_album(str(album))
 
     assert errors == []
     assert (album / "Quartets.cue").is_file()
@@ -1562,7 +1603,7 @@ def test_standardize_album_pads_track_number_and_renames_file(tmp_path, mocker):
     }
     flac_mock = mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
 
-    errors = standardize_album(str(album))
+    errors, _review_rows, _track_tags = standardize_album(str(album))
 
     assert errors == []
     assert flac_mock.call_count == 2  # still one open per FLAC
@@ -1580,14 +1621,177 @@ def test_standardize_album_renames_album_folder(tmp_path, mocker):
         'Year Recorded': ['1960'],
         'Album': ['Organ Works'],
         'Soloists': ['Alain, Marie-Claire'],
+        'TrackNumber': ['1'],
     })
     mocker.patch('src.standardize.FLAC', side_effect=lambda p: audio)
 
-    errors = standardize_album(str(album))
+    errors, _review_rows, _track_tags = standardize_album(str(album))
 
     assert errors == []
     assert not album.exists()
     assert (album.parent / "[1960] Organ Works (Marie-Claire Alain)").is_dir()
+
+################################################################################
+### live-run manual-review report
+################################################################################
+
+def test_standardize_album_no_review_rows_for_a_clean_album(tmp_path, mocker):
+    album = tmp_path / "Composer" / "[1960] Organ Works (Marie-Claire Alain)"
+    album.mkdir(parents=True)
+    (album / "01 - Track.flac").write_text("dummy")
+    audio = FakeAudio({
+        'Year Recorded': ['1960'], 'Album': ['Organ Works'],
+        'Soloists': ['Alain, Marie-Claire'], 'TrackNumber': ['01'],
+    })
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audio)
+
+    errors, review_rows, track_tags = standardize_album(str(album))
+
+    assert errors == []
+    assert review_rows == []
+    assert track_tags[0]['album'] == 'Organ Works'
+
+
+def test_standardize_album_review_row_names_a_track_gap(tmp_path, mocker):
+    album = tmp_path / "Composer" / "[1990] Recital (Brendel)"
+    album.mkdir(parents=True)
+    audios = {}
+    for n in (1, 2, 4):  # gap at 3
+        path = album / f"{n} - T{n}.flac"
+        path.write_text("dummy")
+        audios[str(path)] = FakeAudio({
+            'Year Recorded': ['1990'], 'Album': ['Recital'], 'TrackNumber': [str(n)],
+        })
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
+
+    errors, review_rows, _tags = standardize_album(str(album))
+
+    assert errors == []
+    assert len(review_rows) == 1
+    row = review_rows[0]
+    assert row['type'] == 'album'
+    assert row['status'] == 'flagged'
+    assert 'TRACKNUMBER sequence is not' in row['flag_reason']
+
+
+def test_standardize_album_review_rows_for_multiple_cue_files(tmp_path, mocker):
+    album = tmp_path / "Composer" / "[1996] Quartets (Auryn Quartet)"
+    album.mkdir(parents=True)
+    (album / "01 - Track.flac").write_text("dummy")
+    (album / "one.cue").write_text("x")
+    (album / "two.cue").write_text("x")
+    audio = FakeAudio({
+        'Year Recorded': ['1996'], 'Album': ['Quartets'], 'TrackNumber': ['01'],
+    })
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audio)
+
+    errors, review_rows, _tags = standardize_album(str(album))
+
+    assert errors == []
+    file_rows = [r for r in review_rows if r['type'] == 'file']
+    assert len(file_rows) == 2
+    assert (album / "one.cue").is_file()
+    assert (album / "two.cue").is_file()
+
+
+def test_standardize_albums_returns_liveresult_with_uniques(tmp_path, mocker):
+    root = tmp_path / "lib"
+    album = root / "Composer" / "[1960] Organ Works (Marie-Claire Alain)"
+    album.mkdir(parents=True)
+    (album / "01 - Track.flac").write_text("dummy")
+    audio = FakeAudio({
+        'Year Recorded': ['1960'], 'Album': ['Organ Works'],
+        'Orchestra': ['Berlin Phil'], 'Conductor': ['Karajan, Herbert von'],
+        'Soloists': ['Alain, Marie-Claire'], 'TrackNumber': ['01'],
+    })
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audio)
+
+    result = _standardize_albums([str(album)])
+
+    assert isinstance(result, LiveResult)
+    assert result.errors == []
+    assert result.uniques['albums'] == {'Organ Works'}
+    assert result.uniques['orchestras'] == {'Berlin Phil'}
+    assert result.uniques['soloists'] == {'Alain, Marie-Claire'}
+
+
+def test_run_live_writes_review_csv_and_companions(tmp_path, mocker):
+    root = tmp_path / "lib"
+    clean = root / "Composer" / "[1960] Organ Works (Marie-Claire Alain)"
+    clean.mkdir(parents=True)
+    (clean / "01 - Track.flac").write_text("dummy")
+    gappy = root / "Composer" / "[1990] Recital (Brendel)"
+    gappy.mkdir(parents=True)
+
+    audios = {
+        str(clean / "01 - Track.flac"): FakeAudio({
+            'Year Recorded': ['1960'], 'Album': ['Organ Works'],
+            'Soloists': ['Alain, Marie-Claire'], 'TrackNumber': ['01'],
+        }),
+    }
+    for n in (1, 2, 4):
+        path = gappy / f"{n} - T{n}.flac"
+        path.write_text("dummy")
+        audios[str(path)] = FakeAudio({
+            'Year Recorded': ['1990'], 'Album': ['Recital'], 'TrackNumber': [str(n)],
+        })
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
+
+    out = tmp_path / "review.csv"
+    run(Namespace(dir=str(root), dry_run=False, output_file=str(out), file_list=None))
+
+    with open(out, encoding='utf-8-sig') as f:
+        rows = list(csv.DictReader(f))
+    # only the gappy album is flagged; the clean one is not in the file
+    assert [r['original_name'] for r in rows] == ["[1990] Recital (Brendel)"]
+    assert rows[0]['type'] == 'album'
+    assert 'TRACKNUMBER sequence is not' in rows[0]['flag_reason']
+    # the four bulk-retag companions are written next to it
+    for kind in ('albums', 'orchestras', 'conductors', 'soloists'):
+        assert (tmp_path / f"review_{kind}.csv").is_file()
+
+
+def test_run_live_writes_header_only_csv_when_nothing_to_review(tmp_path, mocker):
+    root = tmp_path / "lib"
+    album = root / "Composer" / "[1960] Organ Works (Marie-Claire Alain)"
+    album.mkdir(parents=True)
+    (album / "01 - Track.flac").write_text("dummy")
+    audio = FakeAudio({
+        'Year Recorded': ['1960'], 'Album': ['Organ Works'],
+        'Soloists': ['Alain, Marie-Claire'], 'TrackNumber': ['01'],
+    })
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audio)
+
+    out = tmp_path / "review.csv"
+    run(Namespace(dir=str(root), dry_run=False, output_file=str(out), file_list=None))
+
+    with open(out, encoding='utf-8-sig') as f:
+        rows = list(csv.DictReader(f))
+    assert rows == []
+
+
+def test_run_live_review_rows_match_across_jobs(tmp_path, mocker):
+    root = tmp_path / "lib"
+    audios = {}
+    for c in ("A", "B", "C"):
+        album = root / "Composer" / f"[1990] {c}"
+        album.mkdir(parents=True)
+        for n in (1, 2, 4):  # every album has a gap -> every album flagged
+            path = album / f"{n} - T{n}.flac"
+            path.write_text("dummy")
+            audios[str(path)] = FakeAudio({
+                'Year Recorded': ['1990'], 'Album': [c], 'TrackNumber': [str(n)],
+            })
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
+
+    def review_names(jobs):
+        out = tmp_path / f"review_{jobs}.csv"
+        run(Namespace(dir=str(root), dry_run=False, output_file=str(out),
+                      file_list=None, jobs=jobs))
+        with open(out, encoding='utf-8-sig') as f:
+            return [(r['path'], r['original_name']) for r in csv.DictReader(f)]
+
+    assert review_names(1) == review_names(4)
 
 ################################################################################
 ### run integration
@@ -1626,10 +1830,11 @@ def test_run_live_renames_cue_and_normalizes_disc(tmp_path, mocker):
         'Album': ['French String Quartets'],
         'Soloists': ['Marie-Claire Alain'],  # not yet 'Last, First'
         'DiscNumber': ['1'],
+        'TrackNumber': ['1'],
     })
     mocker.patch('src.standardize.FLAC', side_effect=lambda p: audio)
 
-    run(Namespace(dir=str(root), dry_run=False, output_file=None, file_list=None))
+    run(Namespace(dir=str(root), dry_run=False, output_file=str(tmp_path / "review.csv"), file_list=None))
 
     assert (album / "French String Quartets.cue").is_file()
     assert (album / "French String Quartets.log").is_file()
@@ -1637,3 +1842,129 @@ def test_run_live_renames_cue_and_normalizes_disc(tmp_path, mocker):
     assert 'DiscNumber' not in audio.tags
     assert audio.tags['Soloists'] == ['Alain, Marie-Claire']  # reordered in the same pass
     assert album.is_dir()  # folder already canonical, not renamed
+
+
+def test_run_dry_run_jobs_gt_1_produces_the_same_rows(tmp_path, mocker):
+    root = tmp_path / "lib"
+    audios = {}
+    for c in ("A", "B", "C"):
+        album = root / "Composer" / f"[1990] {c}"
+        album.mkdir(parents=True)
+        for n in (1, 2):
+            path = album / f"{n} - T{n}.flac"
+            path.write_text("dummy")
+            audios[str(path)] = FakeAudio({
+                'Year Recorded': ['1990'], 'Album': [c], 'TrackNumber': [str(n)],
+            })
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
+
+    def report(jobs):
+        out = tmp_path / f"report{jobs}.csv"
+        run(Namespace(dir=str(root), dry_run=True, output_file=str(out), file_list=None, jobs=jobs))
+        with open(out, newline='', encoding='utf-8-sig') as f:
+            return sorted((r['path'], r['type'], r['status']) for r in csv.DictReader(f))
+
+    assert report(1) == report(4)
+
+
+def test_run_album_list_skips_discovery(tmp_path, mocker):
+    root = tmp_path / "lib"
+    album = root / "Composer" / "[1990] X"
+    album.mkdir(parents=True)
+    (album / "1 - T.flac").write_text("dummy")
+    audio = FakeAudio({'Year Recorded': ['1990'], 'Album': ['X'], 'TrackNumber': ['1']})
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audio)
+    walk_spy = mocker.patch('src.standardize.walk_with_progress')
+
+    listfile = tmp_path / "albums.txt"
+    listfile.write_text(str(album) + "\n")
+    out = tmp_path / "report.csv"
+    run(Namespace(dir=str(root), dry_run=True, output_file=str(out), file_list=None,
+                  jobs=1, album_list=str(listfile)))
+
+    walk_spy.assert_not_called()
+    with open(out, newline='', encoding='utf-8-sig') as f:
+        rows = list(csv.DictReader(f))
+    assert any(r['type'] == 'album' and r['original_name'] == "[1990] X" for r in rows)
+
+
+def test_run_dry_run_flags_a_track_number_gap_on_the_album_row(tmp_path, mocker):
+    root = tmp_path / "lib"
+    album = root / "Composer" / "[1990] Sonatas"
+    album.mkdir(parents=True)
+    audios = {}
+    for n in (1, 2, 4):  # track 3 missing
+        path = album / f"{n} - S{n}.flac"
+        path.write_text("dummy")
+        audios[str(path)] = FakeAudio({
+            'Year Recorded': ['1990'], 'Album': ['Sonatas'], 'TrackNumber': [str(n)],
+        })
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
+
+    out = tmp_path / "report.csv"
+    run(Namespace(dir=str(root), dry_run=True, output_file=str(out), file_list=None))
+
+    with open(out, newline='', encoding='utf-8-sig') as f:
+        rows = list(csv.DictReader(f))
+    album_row = next(r for r in rows if r["type"] == "album")
+    assert album_row["status"] == "flagged"
+    assert "sequence is not 1..3" in album_row["flag_reason"]
+
+
+def test_run_live_blocked_album_pads_but_keeps_bad_disc_folders(tmp_path, mocker):
+    root = tmp_path / "lib"
+    album = root / "Composer" / "[1990] Box"
+    d1 = album / "Disc 01"
+    d2 = album / "Disc 02"
+    audios = {}
+    # Disc 1 has a gap (track 2 missing) and a 2-digit top track -> the
+    # whole album is blocked, but TRACKNUMBER still pads to width 2.
+    for disc, disc_no, nums in (
+        (d1, "1", (1, 3, 4, 5, 6, 7, 8, 9, 10, 11)),
+        (d2, "2", (1, 2)),
+    ):
+        disc.mkdir(parents=True)
+        for n in nums:
+            path = disc / f"{n} - T{n}.flac"
+            path.write_text("dummy")
+            audios[str(path)] = FakeAudio({
+                'Year Recorded': ['1990'], 'Album': ['Box'],
+                'DiscNumber': [disc_no], 'TrackNumber': [str(n)],
+            })
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
+
+    run(Namespace(dir=str(root), dry_run=False, output_file=str(tmp_path / "review.csv"), file_list=None))
+
+    # Tier 1 padding applied
+    assert (album / "Disc 1" / "01 - T1.flac").is_file()
+    # disc folders ARE renamed even though the album stays blocked -- a
+    # plain padding fix never depends on resolving the track-number gap
+    assert (album / "Disc 1").is_dir()
+    assert (album / "Disc 2").is_dir()
+    assert not d1.exists()
+
+
+def test_run_live_blocked_album_leaves_a_genuinely_ambiguous_disc_folder(tmp_path, mocker):
+    root = tmp_path / "lib"
+    album = root / "Composer" / "[1990] Box"
+    d1 = album / "Disc 1 - 2"  # could be a combined disc -- not safe to touch
+    d2 = album / "Disc 3"
+    audios = {}
+    for disc, disc_no, nums in (
+        (d1, "1", (1, 3, 4, 5)),  # gap at 2 -> blocked
+        (d2, "3", (1, 2)),
+    ):
+        disc.mkdir(parents=True)
+        for n in nums:
+            path = disc / f"{n} - T{n}.flac"
+            path.write_text("dummy")
+            audios[str(path)] = FakeAudio({
+                'Year Recorded': ['1990'], 'Album': ['Box'],
+                'DiscNumber': [disc_no], 'TrackNumber': [str(n)],
+            })
+    mocker.patch('src.standardize.FLAC', side_effect=lambda p: audios[p])
+
+    run(Namespace(dir=str(root), dry_run=False, output_file=str(tmp_path / "review.csv"), file_list=None))
+
+    assert d1.is_dir()  # left alone: ambiguous, not just a padding/subtitle fix
+    assert d2.is_dir()

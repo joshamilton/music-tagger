@@ -109,13 +109,23 @@ def validate_inputs(args):
             output_dir = os.path.dirname(args.output_file) or '.'
             if not os.path.isdir(output_dir):
                 raise ValueError("Invalid or missing directory for --output-file.")
+        # A live standardize pass (no --dry-run) also writes a manual-review
+        # report to --output-file: a bare --dir run in either library, and a
+        # classical retag --file-list run. A rename-plan --file-list run
+        # writes no report and needs nothing.
+        retag_file_list = (
+            args.file_list and not args.dry_run and library_type == 'classical'
+            and standardize.detect_file_list_kind(args.file_list) == 'retag'
+        )
+        if not args.dry_run and not args.file_list and not args.output_file:
+            raise ValueError("--output-file is required for a live run.")
+        if retag_file_list and not args.output_file:
+            raise ValueError("--output-file is required when applying a retag map.")
         # Retag mapping CSVs require --dir; rename CSVs do not. Classical only --
         # the popular report's --file-list uses its own report format, not
         # the classical rename/retag CSV shapes detect_file_list_kind expects.
-        if args.file_list and not args.dry_run and library_type == 'classical':
-            kind = standardize.detect_file_list_kind(args.file_list)
-            if kind == 'retag' and (not args.dir or not os.path.isdir(args.dir)):
-                raise ValueError("Retag --file-list requires a valid --dir.")
+        if retag_file_list and (not args.dir or not os.path.isdir(args.dir)):
+            raise ValueError("Retag --file-list requires a valid --dir.")
         scope_file = getattr(args, 'scope_file', None)
         if scope_file:
             if library_type != 'popular':
@@ -234,7 +244,13 @@ def main():
                                          'combined genre/grouping report) without making changes')
     standardize_parser.add_argument(
         '--output-file',
-        help='CSV report of planned/flagged renames (required with --dry-run)',
+        help=(
+            'CSV report path. Required with --dry-run and for a live run. '
+            'With --dry-run: the full plan. On a live run (bare --dir, or '
+            '--file-list with a retag map): the leftover items that still '
+            'need manual review, same format -- edit it and feed it back '
+            'through --file-list.'
+        ),
     )
     standardize_parser.add_argument(
         '--scope-file',
@@ -244,6 +260,26 @@ def main():
             'so only album folders under those paths are checked/cleaned. Speeds up a '
             'large library where only a small, shrinking set of albums still need attention; '
             'run an occasional --dry-run without it to catch anything elsewhere.'
+        ),
+    )
+    standardize_parser.add_argument(
+        '--album-list',
+        help=(
+            'A text file with one album folder path per line (as written by '
+            '--album-list-out on an earlier run). Replaces the ~40-minute discovery '
+            'walk of --dir. Paths that no longer exist are skipped.'
+        ),
+    )
+    standardize_parser.add_argument(
+        '--album-list-out',
+        help='Write the discovered album folder paths, one per line, to this file.',
+    )
+    standardize_parser.add_argument(
+        '--jobs', '-j', type=int, default=6,
+        help=(
+            'Worker threads for the per-album work (default 6). The work is network '
+            'round trips with an idle CPU, so more workers is faster up to the share\'s '
+            'connection limit; use 1 to run serially.'
         ),
     )
 

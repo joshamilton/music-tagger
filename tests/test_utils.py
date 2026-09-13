@@ -16,9 +16,10 @@ import pytest
 from src.utils import (
     album_folder_for_file, filenames_match,
     get_all_tag_values, get_audio_md5, get_repo_root, get_tag,
-    has_untrimmed_whitespace, is_missing_checksum, normalize_nfc,
-    parse_disc_number, parse_track_number, rename_case_only, repair_missing_checksum,
-    setup_logging, strip_whitespace_defect, track_pad_width, walk_with_progress,
+    has_untrimmed_whitespace, is_missing_checksum, load_album_list, map_albums,
+    normalize_nfc, parse_disc_number, parse_track_number, rename_case_only,
+    repair_missing_checksum, setup_logging, strip_whitespace_defect, track_pad_width,
+    walk_with_progress, write_album_list,
 )
 
 from tests.conftest import FakeAudio, FakeCompletedProcess, make_flac_side_effect, mock_sox_failure, mock_sox_success
@@ -356,3 +357,90 @@ def test_walk_with_progress_dirnames_pruning_still_works(tmp_path):
             dirnames[:] = []  # prune: do not descend into skip/nested
 
     assert str(tmp_path / "skip" / "nested") not in visited
+
+################################################################################
+### map_albums / album-list cache
+################################################################################
+
+def test_map_albums_serial_and_threaded_agree(tmp_path):
+    albums = [f"/lib/album{n}" for n in range(50)]
+
+    def work(path):
+        return path.upper()
+
+    serial = map_albums(albums, work, jobs=1, desc="X")
+    threaded = map_albums(albums, work, jobs=8, desc="X")
+    assert sorted(serial) == sorted(threaded) == sorted(p.upper() for p in albums)
+
+
+def test_map_albums_milestone_logging(caplog):
+    albums = [str(n) for n in range(25)]
+    with caplog.at_level(logging.INFO):
+        map_albums(albums, lambda p: p, jobs=1, desc="Work",
+                   milestone_every=10, milestone_logger=logging.getLogger("t"))
+    milestones = [m for m in caplog.messages if "of 25 done" in m]
+    assert milestones == ["Work: 10 of 25 done...", "Work: 20 of 25 done..."]
+
+
+def test_write_then_load_album_list_round_trips(tmp_path):
+    a = tmp_path / "A"
+    b = tmp_path / "B"
+    a.mkdir()
+    b.mkdir()
+    gone = tmp_path / "Gone"
+    out = tmp_path / "albums.txt"
+
+    write_album_list(str(out), [str(b), str(a), str(gone)])
+    loaded = load_album_list(str(out))
+
+    assert loaded == sorted([str(a), str(b)])  # missing path dropped
+
+
+def test_load_album_list_missing_file_is_empty(tmp_path):
+    assert load_album_list(str(tmp_path / "nope.txt")) == []
+
+################################################################################
+### scan_album_tree
+################################################################################
+
+from src.utils import scan_album_tree
+
+
+def test_scan_album_tree_single_disc(tmp_path):
+    album = tmp_path / "Album"
+    album.mkdir()
+    (album / "01 - A.flac").write_text("x")
+    (album / "02 - B.flac").write_text("x")
+    (album / "rip.cue").write_text("x")
+    (album / "rip.log").write_text("x")
+    art = album / "Artwork"
+    art.mkdir()
+    (art / "front.jpg").write_text("x")
+
+    flac_files, subfolders, cue_log_by_dir = scan_album_tree(str(album))
+
+    assert [name for _d, name in flac_files] == ["01 - A.flac", "02 - B.flac"]
+    assert subfolders == {"Artwork": False}          # no keep-list file inside
+    assert cue_log_by_dir == {str(album): (["rip.cue"], ["rip.log"])}
+
+
+def test_scan_album_tree_multi_disc_and_keep_subfolder(tmp_path):
+    album = tmp_path / "Album"
+    d1 = album / "Disc 1"
+    d2 = album / "Disc 2"
+    d1.mkdir(parents=True)
+    d2.mkdir(parents=True)
+    (d1 / "01 - A.flac").write_text("x")
+    (d1 / "img.cue").write_text("x")
+    (d2 / "01 - B.flac").write_text("x")
+    bonus = album / "Bonus"
+    bonus.mkdir()
+    (bonus / "extra.flac").write_text("x")
+
+    flac_files, subfolders, cue_log_by_dir = scan_album_tree(str(album))
+
+    assert {name for _d, name in flac_files} == {"01 - A.flac", "01 - B.flac", "extra.flac"}
+    assert subfolders == {"Disc 1": True, "Disc 2": True, "Bonus": True}
+    assert cue_log_by_dir[str(d1)] == (["img.cue"], [])
+    assert cue_log_by_dir[str(d2)] == ([], [])
+    assert str(bonus) not in cue_log_by_dir  # not a disc folder
