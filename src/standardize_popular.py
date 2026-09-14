@@ -71,17 +71,19 @@ from standardize import (
     _stage_disc_number,
     _stage_track_number,
     earliest_year,
-    find_album_folders,
-    find_album_folders_quiet,
 )
 from utils import (
     ALBUM_MILESTONE_INTERVAL,
+    find_album_folders,
+    find_album_folders_quiet,
+    find_album_folders_under_paths,
     get_all_tag_values,
     get_tag,
     has_untrimmed_whitespace,
     load_album_list,
     map_albums,
     normalize_nfc,
+    read_scoped_album_paths,
     rename_case_only,
     same_fs_object,
     sanitize_path_component,
@@ -1266,65 +1268,6 @@ def read_popular_file_list(file_list_path):
                 continue
             rows.append({key: (row.get(key) or '').strip() for key in POPULAR_REPORT_FIELDNAMES})
     return rows
-
-
-def read_scoped_album_paths(file_list_path):
-    """
-    Read a popular report CSV (any status, any row type) and return the
-    unique 'path' values it lists, for --scope-file.
-
-    Every row type's path is a valid scan root: an 'album' row's path is
-    an album folder itself; a 'grouping-folder' or 'artist-folder' row's
-    path is an ancestor that can hold more than one album folder; an
-    'album-collision' row's path is one of the colliding album folders.
-    find_album_folders_under_paths resolves each into actual album
-    folders, so this just needs to gather the raw list.
-
-    Args:
-        file_list_path (str): Path to a popular report CSV.
-
-    Returns:
-        list: Unique, non-empty path strings, in the order first seen.
-    """
-    seen = []
-    with open(file_list_path, 'r', encoding='utf-8-sig') as csvfile:
-        reader = csv.DictReader(csvfile)
-        for row in reader:
-            path = (row.get('path') or '').strip()
-            if path and path not in seen:
-                seen.append(path)
-    return seen
-
-
-def find_album_folders_under_paths(paths):
-    """
-    Resolve --scope-file's raw path list into actual album folders: walk
-    each path with find_album_folders_quiet (which already handles a path
-    that is itself an album folder, or an ancestor holding one or more),
-    and union the results into one deduplicated, sorted list.
-
-    Progress is reported once, over this list of paths (typically a few
-    hundred), not once per path -- find_album_folders's own "Finding
-    albums" bar is right for one big walk, but calling it once per scoped
-    path would print a separate, near-instant bar for every single one.
-
-    A path that no longer exists (already fixed and renamed away by an
-    earlier run) contributes nothing -- a walk over a missing directory
-    just finds no folders, not an error, since a --scope-file is expected
-    to go stale as the library gets cleaned up.
-
-    Args:
-        paths (list): Raw path strings, e.g. from read_scoped_album_paths.
-
-    Returns:
-        list: Deduplicated, sorted album folder paths.
-    """
-    albums = set()
-    for index, path in enumerate(tqdm(paths, desc="Finding albums", unit="path"), start=1):
-        albums.update(find_album_folders_quiet(path))
-        if index % ALBUM_MILESTONE_INTERVAL == 0:
-            logger.info(f"Resolved {index} of {len(paths)} scoped path(s) so far...")
-    return sorted(albums)
 
 
 def cleanup_empty_ancestors(start_dir, root_dir):

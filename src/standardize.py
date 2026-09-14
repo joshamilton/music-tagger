@@ -32,6 +32,9 @@ from utils import (
     TRACK_MILESTONE_INTERVAL,
     album_folder_for_file,
     filenames_match,
+    find_album_folders,
+    find_album_folders_under_paths,
+    find_disc_children,
     find_flac_files,
     get_tag,
     has_untrimmed_whitespace,
@@ -41,7 +44,6 @@ from utils import (
     rename_within,
     same_fs_object,
     sanitize_path_component,
-    walk_with_progress,
     write_album_list,
 )
 
@@ -51,7 +53,6 @@ logger = logging.getLogger(__name__)
 ### Constants
 ################################################################################
 
-AUDIO_EXTENSIONS = {'.flac', '.ape', '.wv', '.wav', '.iso', '.m4a'}
 CUE_LOG_EXTENSIONS = {'.cue', '.log'}
 YEAR_PATTERN = re.compile(r'\d{4}')
 TRACK_FILE_PATTERN = re.compile(r'^(\d+)( - .*)$')
@@ -99,135 +100,6 @@ EMPTY_OBSERVED = {
 #   uniques     - unique Album/Orchestra/Conductor/Soloist sets for the
 #                 companion CSVs written next to the review report
 LiveResult = namedtuple('LiveResult', ['errors', 'review_rows', 'uniques'])
-
-################################################################################
-### Discovery helpers
-################################################################################
-
-def has_audio_files(directory):
-    """Return True if directory directly contains at least one audio file."""
-    try:
-        for entry in os.listdir(directory):
-            if os.path.splitext(entry)[1].lower() in AUDIO_EXTENSIONS:
-                return True
-    except OSError:
-        return False
-    return False
-
-
-def has_flac_files(directory):
-    """Return True if directory directly contains at least one .flac file."""
-    try:
-        for entry in os.listdir(directory):
-            if entry.lower().endswith('.flac'):
-                return True
-    except OSError:
-        return False
-    return False
-
-
-def find_disc_children(album_path):
-    """
-    Return list of (folder_name, disc_number) for disc-like children with audio.
-
-    Args:
-        album_path (str): Path to an album directory.
-
-    Returns:
-        list: Sorted by disc_number, then folder_name.
-    """
-    children = []
-    try:
-        entries = os.listdir(album_path)
-    except OSError:
-        return children
-
-    for entry in entries:
-        child_path = os.path.join(album_path, entry)
-        if not os.path.isdir(child_path):
-            continue
-        disc_number = parse_disc_number(entry)
-        if disc_number is None:
-            continue
-        if not has_audio_files(child_path):
-            continue
-        children.append((entry, disc_number))
-
-    children.sort(key=lambda x: (x[1], x[0]))
-    return children
-
-
-def is_album_folder(directory, filenames=None, dirnames=None):
-    """
-    Album if it has FLACs directly or disc children with audio; never a
-    disc folder.
-
-    filenames / dirnames: when the caller already has the directory's own
-    listing (from os.walk), pass it -- the direct-FLAC test then costs no
-    I/O, and find_disc_children (which does listdirs) is only reached when
-    there are no direct FLACs and a subfolder name looks disc-like.
-    Passing neither keeps the old always-listdir behavior.
-    """
-    name = os.path.basename(directory.rstrip(os.sep))
-    if parse_disc_number(name) is not None:
-        return False
-
-    if filenames is None:
-        return has_flac_files(directory) or bool(find_disc_children(directory))
-
-    if any(f.lower().endswith('.flac') for f in filenames):
-        return True
-    if dirnames and any(parse_disc_number(d) is not None for d in dirnames):
-        return bool(find_disc_children(directory))
-    return False
-
-
-def find_album_folders(root_dir):
-    """
-    Walk root_dir and return album folder paths (with or without disc children).
-
-    Deduplicated: a directory walk should never yield the same path twice,
-    but a network share can (a bind mount, an alias, a listing glitch), and
-    every downstream consumer -- the dry-run report, a live rename --
-    assumes one row per unique album folder. A dirpath repeated in the walk
-    would otherwise become a duplicate row and, in a live rename, a second
-    attempt on an already-moved source ("missing source").
-    """
-    albums = []
-    for dirpath, dirnames, filenames in walk_with_progress(
-        root_dir, desc="Finding albums", unit="folder"
-    ):
-        if is_album_folder(dirpath, filenames, dirnames):
-            albums.append(dirpath)
-            if len(albums) % ALBUM_MILESTONE_INTERVAL == 0:
-                logger.info(f"Found {len(albums)} album folders so far...")
-            dirnames[:] = [d for d in dirnames if parse_disc_number(d) is None]
-    return sorted(set(albums))
-
-
-def find_album_folders_quiet(root_dir):
-    """
-    Same walk as find_album_folders, but with no progress bar or milestone
-    logging of its own -- for a caller (standardize_popular.
-    find_album_folders_under_paths) that calls this once per scoped path
-    and reports progress itself, over that list of paths, rather than
-    showing one tiny, spammy "Finding albums" bar per call.
-    """
-    albums = []
-    for dirpath, dirnames, filenames in os.walk(root_dir):
-        if is_album_folder(dirpath, filenames, dirnames):
-            albums.append(dirpath)
-            dirnames[:] = [d for d in dirnames if parse_disc_number(d) is None]
-    return sorted(set(albums))
-
-
-def find_album_folders_with_discs(root_dir):
-    """Return album paths that have at least one disc-like child with audio."""
-    return [
-        path for path in find_album_folders(root_dir)
-        if find_disc_children(path)
-    ]
-
 
 ################################################################################
 ### Disc mapping
@@ -1566,18 +1438,72 @@ def apply_plan_live_for_albums(album_paths, jobs=1):
     return _standardize_albums(sorted(album_paths), jobs=jobs)
 
 
+def read_scoped_album_paths(file_list_path):
+    """
+    Read a classical standardize report CSV (any status, any row type) and
+    return the album folder path implied by each row, deduplicated in
+    first-seen order, for --scope-file.
+
+    Unlike popular's report, classical's 'path' column means something
+    different per row type:
+      - 'disc' row: 'path' is already the album folder (build_disc_mappings
+        sets it directly).
+      - 'album' row: 'path' is the album's *parent* (analyze_album's
+        os.path.dirname(album_path)), so original_name is appended back.
+      - 'file' (CUE/LOG) row: 'path' is the directory the file lives in --
+        the album folder itself, unless the CUE/LOG sits in a disc
+        subfolder, in which case 'path' is that subfolder and its parent
+        is the album folder.
+    Each candidate then goes through utils.find_album_folders_under_paths,
+    the same generic resolver popular uses -- which also drops a path that
+    no longer exists, so a --scope-file naturally goes stale gracefully as
+    the library gets cleaned up.
+
+    Args:
+        file_list_path (str): Path to a classical standardize report CSV.
+
+    Returns:
+        list: Unique, non-empty candidate path strings, in first-seen order.
+    """
+    seen = []
+    with open(file_list_path, 'r', encoding='utf-8-sig') as csvfile:
+        reader = csv.DictReader(csvfile)
+        for row in reader:
+            path = (row.get('path') or '').strip()
+            row_type = (row.get('type') or '').strip()
+            if not path:
+                continue
+            if row_type == 'album':
+                original_name = (row.get('original_name') or '').strip()
+                candidate = os.path.join(path, original_name) if original_name else path
+            elif row_type == 'file' and parse_disc_number(os.path.basename(path.rstrip(os.sep))) is not None:
+                candidate = os.path.dirname(path)
+            else:
+                candidate = path
+            if candidate and candidate not in seen:
+                seen.append(candidate)
+    return seen
+
+
 def resolve_album_list(args):
     """
-    The album folder list for a classical --dir run: read from
-    --album-list when given (skipping the ~40-minute discovery walk), else
+    The album folder list for a classical --dir run: from --scope-file,
+    then --album-list (skipping the ~40-minute discovery walk), else
     discovered under --dir. Writes the list to --album-list-out when set,
     so a later run can pass it back as --album-list.
     """
-    album_list = getattr(args, 'album_list', None)
-    if album_list:
-        albums = load_album_list(album_list)
+    scope_file = getattr(args, 'scope_file', None)
+    if scope_file:
+        scoped_paths = read_scoped_album_paths(scope_file)
+        albums = find_album_folders_under_paths(scoped_paths)
         logger.info(
-            f"--album-list {album_list}: {len(albums)} album folder(s); skipping discovery."
+            f"--scope-file {scope_file}: {len(scoped_paths)} path(s) resolved to "
+            f"{len(albums)} album(s); skipping the full walk of {args.dir}."
+        )
+    elif getattr(args, 'album_list', None):
+        albums = load_album_list(args.album_list)
+        logger.info(
+            f"--album-list {args.album_list}: {len(albums)} album folder(s); skipping discovery."
         )
     else:
         albums = find_album_folders(args.dir)

@@ -44,8 +44,6 @@ from src.standardize import (
     disc_pad_width,
     earliest_year,
     empty_unique_tag_sets,
-    find_album_folders,
-    find_album_folders_quiet,
     flip_to_last_first,
     format_conductor,
     format_soloists,
@@ -54,7 +52,9 @@ from src.standardize import (
     parse_disc_number,
     planned_renames_from_dir,
     read_rename_list,
+    read_scoped_album_paths,
     remap_soloists_field,
+    resolve_album_list,
     resolve_album_title,
     run,
     sanitize_component,
@@ -112,58 +112,6 @@ def test_album_folder_for_file_direct_and_via_disc():
         album_folder_for_file("/lib/Composer/Album/Disc 1/track.flac")
         == "/lib/Composer/Album"
     )
-
-################################################################################
-### find_album_folders
-################################################################################
-
-def test_find_album_folders_deduplicates_repeated_walk_entries(tmp_path, mocker):
-    # a directory walk should never yield the same path twice, but a
-    # network share can (a bind mount, an alias, a listing glitch), and
-    # every downstream consumer (a dry-run report, a live rename) assumes
-    # one entry per unique album folder -- a repeated entry would
-    # otherwise become a duplicate row and, in a live rename, a second
-    # attempt on an already-moved source.
-    album = tmp_path / "Artist" / "[1959] Album"
-    album.mkdir(parents=True)
-    (album / "01.flac").write_text("dummy")
-
-    def fake_walk(*_args, **_kwargs):
-        yield str(tmp_path), ["Artist"], []
-        yield str(tmp_path / "Artist"), ["[1959] Album"], []
-        yield str(album), [], ["01.flac"]
-        yield str(album), [], ["01.flac"]  # the same folder, listed twice
-
-    mocker.patch('src.standardize.walk_with_progress', side_effect=fake_walk)
-
-    assert find_album_folders(str(tmp_path)) == [str(album)]
-
-def test_find_album_folders_quiet_finds_the_same_albums_with_no_progress_bar(tmp_path, mocker):
-    album = tmp_path / "Artist" / "[1959] Album"
-    album.mkdir(parents=True)
-    (album / "01.flac").write_text("dummy")
-    walk_spy = mocker.patch('src.standardize.walk_with_progress')
-
-    assert find_album_folders_quiet(str(tmp_path)) == [str(album)]
-    walk_spy.assert_not_called()
-
-
-def test_is_album_folder_with_listing_does_no_io_for_a_plain_album(tmp_path, mocker):
-    from src.standardize import is_album_folder
-    listdir_spy = mocker.spy(os, 'listdir')
-    assert is_album_folder(str(tmp_path / "X"), ["01.flac", "02.flac"], []) is True
-    assert is_album_folder(str(tmp_path / "X"), ["cover.jpg"], []) is False
-    listdir_spy.assert_not_called()
-
-
-def test_is_album_folder_with_listing_checks_disc_children_only_when_disc_like(tmp_path):
-    from src.standardize import is_album_folder
-    album = tmp_path / "Box"
-    disc = album / "Disc 1"
-    disc.mkdir(parents=True)
-    (disc / "01.flac").write_text("dummy")
-    assert is_album_folder(str(album), [], ["Disc 1"]) is True
-    assert is_album_folder(str(album), [], ["Artwork"]) is False
 
 ################################################################################
 ### build_disc_mappings
@@ -1874,7 +1822,7 @@ def test_run_album_list_skips_discovery(tmp_path, mocker):
     (album / "1 - T.flac").write_text("dummy")
     audio = FakeAudio({'Year Recorded': ['1990'], 'Album': ['X'], 'TrackNumber': ['1']})
     mocker.patch('src.standardize.FLAC', side_effect=lambda p: audio)
-    walk_spy = mocker.patch('src.standardize.walk_with_progress')
+    walk_spy = mocker.patch('src.utils.walk_with_progress')
 
     listfile = tmp_path / "albums.txt"
     listfile.write_text(str(album) + "\n")
@@ -1886,6 +1834,105 @@ def test_run_album_list_skips_discovery(tmp_path, mocker):
     with open(out, newline='', encoding='utf-8-sig') as f:
         rows = list(csv.DictReader(f))
     assert any(r['type'] == 'album' and r['original_name'] == "[1990] X" for r in rows)
+
+################################################################################
+### read_scoped_album_paths / resolve_album_list (--scope-file)
+################################################################################
+
+def _write_scope_csv(path, rows):
+    with open(path, 'w', newline='', encoding='utf-8-sig') as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+
+
+def test_read_scoped_album_paths_album_row_joins_path_and_original_name(tmp_path):
+    parent = str(tmp_path / "Composer")
+    row = empty_plan_fields(path=parent, original_name="[1990] Sonatas", type='album', status='skipped')
+    csv_path = tmp_path / "report.csv"
+    _write_scope_csv(csv_path, [row])
+
+    assert read_scoped_album_paths(str(csv_path)) == [os.path.join(parent, "[1990] Sonatas")]
+
+
+def test_read_scoped_album_paths_disc_row_path_is_already_the_album(tmp_path):
+    album_path = str(tmp_path / "Composer" / "[1990] Sonatas")
+    row = empty_plan_fields(path=album_path, original_name="Disc 1", new_name="Disc 01", type='disc', status='planned')
+    csv_path = tmp_path / "report.csv"
+    _write_scope_csv(csv_path, [row])
+
+    assert read_scoped_album_paths(str(csv_path)) == [album_path]
+
+
+def test_read_scoped_album_paths_file_row_at_album_root_stays_as_is(tmp_path):
+    album_path = str(tmp_path / "Composer" / "[1990] Sonatas")
+    row = empty_plan_fields(path=album_path, original_name="old.cue", new_name="Sonatas.cue", type='file', status='planned')
+    csv_path = tmp_path / "report.csv"
+    _write_scope_csv(csv_path, [row])
+
+    assert read_scoped_album_paths(str(csv_path)) == [album_path]
+
+
+def test_read_scoped_album_paths_file_row_in_disc_subfolder_resolves_to_parent(tmp_path):
+    album_path = str(tmp_path / "Composer" / "[1990] Sonatas")
+    disc_dir = os.path.join(album_path, "Disc 1")
+    row = empty_plan_fields(path=disc_dir, original_name="old.cue", new_name="Sonatas - Disc 1.cue", type='file', status='planned')
+    csv_path = tmp_path / "report.csv"
+    _write_scope_csv(csv_path, [row])
+
+    assert read_scoped_album_paths(str(csv_path)) == [album_path]
+
+
+def test_read_scoped_album_paths_dedupes_in_first_seen_order(tmp_path):
+    album_path = str(tmp_path / "Composer" / "[1990] Sonatas")
+    other_album = str(tmp_path / "Composer" / "[1991] Other")
+    disc_row = empty_plan_fields(path=album_path, original_name="Disc 1", new_name="Disc 01", type='disc', status='planned')
+    file_row = empty_plan_fields(path=album_path, original_name="old.cue", new_name="Sonatas.cue", type='file', status='planned')
+    other_row = empty_plan_fields(path=str(tmp_path / "Composer"), original_name="[1991] Other", type='album', status='skipped')
+    csv_path = tmp_path / "report.csv"
+    _write_scope_csv(csv_path, [disc_row, file_row, other_row])
+
+    assert read_scoped_album_paths(str(csv_path)) == [album_path, other_album]
+
+
+def test_resolve_album_list_scope_file_takes_priority_over_album_list(tmp_path):
+    root = tmp_path / "lib"
+    album_a = root / "Composer" / "[1990] A"
+    album_b = root / "Composer" / "[1991] B"
+    album_a.mkdir(parents=True)
+    album_b.mkdir(parents=True)
+    (album_a / "01.flac").write_text("dummy")
+    (album_b / "01.flac").write_text("dummy")
+
+    scope_row = empty_plan_fields(path=str(root / "Composer"), original_name="[1990] A", type='album', status='skipped')
+    scope_csv = tmp_path / "scope.csv"
+    _write_scope_csv(scope_csv, [scope_row])
+
+    album_list_file = tmp_path / "albums.txt"
+    album_list_file.write_text(str(album_b) + "\n")
+
+    albums = resolve_album_list(Namespace(
+        dir=str(root), scope_file=str(scope_csv), album_list=str(album_list_file), album_list_out=None,
+    ))
+
+    assert albums == [str(album_a)]
+
+
+def test_resolve_album_list_falls_back_to_album_list_without_scope_file(tmp_path):
+    root = tmp_path / "lib"
+    album_b = root / "Composer" / "[1991] B"
+    album_b.mkdir(parents=True)
+    (album_b / "01.flac").write_text("dummy")
+
+    album_list_file = tmp_path / "albums.txt"
+    album_list_file.write_text(str(album_b) + "\n")
+
+    albums = resolve_album_list(Namespace(
+        dir=str(root), scope_file=None, album_list=str(album_list_file), album_list_out=None,
+    ))
+
+    assert albums == [str(album_b)]
 
 
 def test_run_dry_run_flags_a_track_number_gap_on_the_album_row(tmp_path, mocker):

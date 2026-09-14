@@ -34,7 +34,8 @@ def validate_inputs(args):
     For read: ensures that the output Excel file path is valid
     For write: ensures that the input Excel file path is valid
     For write: ensures that the output Excel file path is valid
-    For cleanup: ensures that a valid directory path is given
+    For cleanup: ensures that a valid directory path is given, and that
+        --file-list, if given, points at an existing file
     For remove-flac: ensures that a valid directory path is given
     For convert: ensures that either a valid directory or file list is given
     For structure: ensures that a valid directory path is given
@@ -46,9 +47,9 @@ def validate_inputs(args):
         --file-list is a live one-pass rename plus leading/trailing
         whitespace cleanup; --dir is still required for it, checked below
         alongside classical's bare --dir live mode
-    For standardize: --scope-file (popular --dry-run or bare --dir only,
-        never with --file-list) must exist; it replaces the walk over
-        --dir with the album folders found under its listed paths
+    For standardize: --scope-file (either library type, --dry-run or bare
+        --dir only, never with --file-list) must exist; it replaces the
+        walk over --dir with the album folders found under its listed paths
 
     Args:
         args (argparse.Namespace): Parsed command-line arguments.
@@ -81,6 +82,9 @@ def validate_inputs(args):
     elif args.command == 'cleanup':
         if not args.dir or not os.path.isdir(args.dir):
             raise ValueError("Invalid or missing directory path containing music files.")
+        file_list = getattr(args, 'file_list', None)
+        if file_list and not os.path.isfile(file_list):
+            raise ValueError("Invalid or missing --file-list path.")
     elif args.command == 'remove-flac':
         if not args.dir or not os.path.isdir(args.dir):
             raise ValueError("Invalid or missing directory path containing music files.")
@@ -128,8 +132,6 @@ def validate_inputs(args):
             raise ValueError("Retag --file-list requires a valid --dir.")
         scope_file = getattr(args, 'scope_file', None)
         if scope_file:
-            if library_type != 'popular':
-                raise ValueError("--scope-file supports only --library-type popular.")
             if args.file_list:
                 raise ValueError("Do not combine --scope-file with --file-list.")
             if not os.path.isfile(scope_file):
@@ -198,6 +200,26 @@ def main():
                                 help='Directory containing music files')
     cleanup_parser.add_argument('--dry-run', action='store_true',
                                 help='Generate a report without making changes')
+    cleanup_parser.add_argument(
+        '--file-list',
+        help=(
+            'A text file with one file path per line (as written by '
+            '--file-list-out on an earlier run). Replaces the discovery walk '
+            'of --dir. Paths that no longer exist are skipped.'
+        ),
+    )
+    cleanup_parser.add_argument(
+        '--file-list-out',
+        help='Write every file path found this run, one per line, to this file.',
+    )
+    cleanup_parser.add_argument(
+        '--jobs', '-j', type=int, default=6,
+        help=(
+            'Worker threads for scanning and fixing FLAC files (default 6). The work is '
+            'network round trips with an idle CPU, so more workers is faster up to the '
+            'share\'s connection limit; use 1 to run serially.'
+        ),
+    )
 
     remove_flac_parser = subparsers.add_parser('remove-flac', help='Delete FLAC, log, cue, and image/playlist files (post-conversion cleanup)', parents=[log_parent])
     remove_flac_parser.add_argument('--dir', '-d', required=True,
@@ -255,9 +277,9 @@ def main():
     standardize_parser.add_argument(
         '--scope-file',
         help=(
-            'Popular only, with --dry-run or bare --dir (live mode): a CSV (typically a '
-            'previous --dry-run report) whose unique path values replace the walk over --dir, '
-            'so only album folders under those paths are checked/cleaned. Speeds up a '
+            'Either library type, with --dry-run or bare --dir (live mode): a CSV (typically a '
+            'previous report from this same command) whose rows replace the walk over --dir, '
+            'so only the album folders those rows point at are checked/cleaned. Speeds up a '
             'large library where only a small, shrinking set of albums still need attention; '
             'run an occasional --dry-run without it to catch anything elsewhere.'
         ),

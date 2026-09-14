@@ -133,34 +133,35 @@ def walk_with_progress(search_dir, desc, unit="folder"):
             pbar.update(1)
             yield dirpath, dirnames, filenames
 
-def map_albums(albums, fn, *, jobs=1, desc="Processing albums", milestone_every=None,
-               milestone_logger=None):
+def run_in_pool(items, fn, *, jobs=1, desc="Processing", unit="item", milestone_every=None,
+                milestone_logger=None):
     """
-    Run fn(album_path) over every album, with a tqdm progress bar and an
-    optional periodic milestone log line, returning the results in
-    completion order.
+    Run fn(item) over every item, with a tqdm progress bar and an optional
+    periodic milestone log line, returning the results in completion order.
 
-    The per-album work in standardize is network round trips with an idle
-    CPU, so running the albums on a thread pool overlaps the latency. Each
-    album is an independent unit -- fn touches only paths inside that one
-    album (plus, for a rename, its immediate parent) -- so distinct albums
-    in distinct threads do not contend. fn MUST NOT raise: it returns
-    whatever the caller needs to reduce afterward (typically an object
-    carrying its own error list).
+    Shared by every command whose per-item work is network round trips with
+    an idle CPU (standardize's per-album work, cleanup's per-file scan/fix)
+    -- running the items on a thread pool overlaps the latency. Each item
+    must be an independent unit of work with no cross-item contention. fn
+    MUST NOT raise: it returns whatever the caller needs to reduce
+    afterward (typically an object carrying its own error list, or a tuple
+    that includes the item itself so results remain self-describing once
+    threading reorders them).
 
     Args:
-        albums (list): album folder paths.
-        fn (callable): fn(album_path) -> result.
+        items (list): units of work.
+        fn (callable): fn(item) -> result.
         jobs (int): worker threads; <= 1 runs serially in the calling
             thread (keeps tracebacks and --pdb usable).
         desc (str): progress bar / milestone label.
+        unit (str): progress bar unit label.
         milestone_every (int or None): log a milestone every N completions.
         milestone_logger (logging.Logger or None): where to log milestones.
 
     Returns:
         list: fn's results (completion order when threaded).
     """
-    total = len(albums)
+    total = len(items)
 
     def _milestone(done):
         if milestone_every and milestone_logger and done % milestone_every == 0:
@@ -168,8 +169,8 @@ def map_albums(albums, fn, *, jobs=1, desc="Processing albums", milestone_every=
 
     if jobs is None or jobs <= 1:
         results = []
-        for index, album in enumerate(tqdm(albums, desc=desc, unit="album"), start=1):
-            results.append(fn(album))
+        for index, item in enumerate(tqdm(items, desc=desc, unit=unit), start=1):
+            results.append(fn(item))
             _milestone(index)
         return results
 
@@ -177,14 +178,23 @@ def map_albums(albums, fn, *, jobs=1, desc="Processing albums", milestone_every=
     lock = threading.Lock()
     done = 0
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(fn, album) for album in albums]
-        for future in tqdm(as_completed(futures), total=total, desc=desc, unit="album"):
+        futures = [pool.submit(fn, item) for item in items]
+        for future in tqdm(as_completed(futures), total=total, desc=desc, unit=unit):
             results.append(future.result())
             with lock:
                 done += 1
                 current = done
             _milestone(current)
     return results
+
+def map_albums(albums, fn, *, jobs=1, desc="Processing albums", milestone_every=None,
+               milestone_logger=None):
+    """
+    run_in_pool specialized for album folders (unit="album"). See
+    run_in_pool for the full contract; standardize.py is the caller.
+    """
+    return run_in_pool(albums, fn, jobs=jobs, desc=desc, unit="album",
+                        milestone_every=milestone_every, milestone_logger=milestone_logger)
 
 def load_album_list(path):
     """
@@ -205,6 +215,25 @@ def write_album_list(path, albums):
     with open(path, 'w', encoding='utf-8') as handle:
         for album in sorted(albums):
             handle.write(f"{album}\n")
+
+def load_file_list(path):
+    """
+    Read file paths (one per line) from a text file written by an earlier
+    run's --file-list-out. Keeps only paths that still exist as files;
+    returns them sorted and deduplicated. [] if the file cannot be read.
+    """
+    try:
+        with open(path, encoding='utf-8') as handle:
+            lines = [line.strip() for line in handle]
+    except OSError:
+        return []
+    return sorted({line for line in lines if line and os.path.isfile(line)})
+
+def write_file_list(path, paths):
+    """Write file paths, one per line, sorted, to path."""
+    with open(path, 'w', encoding='utf-8') as handle:
+        for file_path in sorted(paths):
+            handle.write(f"{file_path}\n")
 
 def filenames_match(name_a, name_b):
     """
@@ -361,6 +390,200 @@ def album_folder_for_file(file_path):
     if parse_disc_number(os.path.basename(parent)) is not None:
         return os.path.dirname(parent)
     return parent
+
+################################################################################
+### Album discovery -- shared by standardize.py (classical) and
+### standardize_popular.py, plus the --scope-file resolver below
+################################################################################
+
+AUDIO_EXTENSIONS = {'.flac', '.ape', '.wv', '.wav', '.iso', '.m4a'}
+
+def has_audio_files(directory):
+    """Return True if directory directly contains at least one audio file."""
+    try:
+        for entry in os.listdir(directory):
+            if os.path.splitext(entry)[1].lower() in AUDIO_EXTENSIONS:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def has_flac_files(directory):
+    """Return True if directory directly contains at least one .flac file."""
+    try:
+        for entry in os.listdir(directory):
+            if entry.lower().endswith('.flac'):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def find_disc_children(album_path):
+    """
+    Return list of (folder_name, disc_number) for disc-like children with audio.
+
+    Args:
+        album_path (str): Path to an album directory.
+
+    Returns:
+        list: Sorted by disc_number, then folder_name.
+    """
+    children = []
+    try:
+        entries = os.listdir(album_path)
+    except OSError:
+        return children
+
+    for entry in entries:
+        child_path = os.path.join(album_path, entry)
+        if not os.path.isdir(child_path):
+            continue
+        disc_number = parse_disc_number(entry)
+        if disc_number is None:
+            continue
+        if not has_audio_files(child_path):
+            continue
+        children.append((entry, disc_number))
+
+    children.sort(key=lambda x: (x[1], x[0]))
+    return children
+
+
+def is_album_folder(directory, filenames=None, dirnames=None):
+    """
+    Album if it has FLACs directly or disc children with audio; never a
+    disc folder.
+
+    filenames / dirnames: when the caller already has the directory's own
+    listing (from os.walk), pass it -- the direct-FLAC test then costs no
+    I/O, and find_disc_children (which does listdirs) is only reached when
+    there are no direct FLACs and a subfolder name looks disc-like.
+    Passing neither keeps the old always-listdir behavior.
+    """
+    name = os.path.basename(directory.rstrip(os.sep))
+    if parse_disc_number(name) is not None:
+        return False
+
+    if filenames is None:
+        return has_flac_files(directory) or bool(find_disc_children(directory))
+
+    if any(f.lower().endswith('.flac') for f in filenames):
+        return True
+    if dirnames and any(parse_disc_number(d) is not None for d in dirnames):
+        return bool(find_disc_children(directory))
+    return False
+
+
+def find_album_folders(root_dir):
+    """
+    Walk root_dir and return album folder paths (with or without disc children).
+
+    Deduplicated: a directory walk should never yield the same path twice,
+    but a network share can (a bind mount, an alias, a listing glitch), and
+    every downstream consumer -- the dry-run report, a live rename --
+    assumes one row per unique album folder. A dirpath repeated in the walk
+    would otherwise become a duplicate row and, in a live rename, a second
+    attempt on an already-moved source ("missing source").
+    """
+    albums = []
+    for dirpath, dirnames, filenames in walk_with_progress(
+        root_dir, desc="Finding albums", unit="folder"
+    ):
+        if is_album_folder(dirpath, filenames, dirnames):
+            albums.append(dirpath)
+            if len(albums) % ALBUM_MILESTONE_INTERVAL == 0:
+                logger.info(f"Found {len(albums)} album folders so far...")
+            dirnames[:] = [d for d in dirnames if parse_disc_number(d) is None]
+    return sorted(set(albums))
+
+
+def find_album_folders_quiet(root_dir):
+    """
+    Same walk as find_album_folders, but with no progress bar or milestone
+    logging of its own -- for a caller (find_album_folders_under_paths)
+    that calls this once per scoped path and reports progress itself, over
+    that list of paths, rather than showing one tiny, spammy "Finding
+    albums" bar per call.
+    """
+    albums = []
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        if is_album_folder(dirpath, filenames, dirnames):
+            albums.append(dirpath)
+            dirnames[:] = [d for d in dirnames if parse_disc_number(d) is None]
+    return sorted(set(albums))
+
+
+def find_album_folders_with_discs(root_dir):
+    """Return album paths that have at least one disc-like child with audio."""
+    return [
+        path for path in find_album_folders(root_dir)
+        if find_disc_children(path)
+    ]
+
+
+def find_album_folders_under_paths(paths):
+    """
+    Resolve a --scope-file's raw path list into actual album folders: walk
+    each path with find_album_folders_quiet (which already handles a path
+    that is itself an album folder, or an ancestor holding one or more),
+    and union the results into one deduplicated, sorted list.
+
+    Progress is reported once, over this list of paths (typically a few
+    hundred), not once per path -- find_album_folders's own "Finding
+    albums" bar is right for one big walk, but calling it once per scoped
+    path would print a separate, near-instant bar for every single one.
+
+    A path that no longer exists (already fixed and renamed away by an
+    earlier run) contributes nothing -- a walk over a missing directory
+    just finds no folders, not an error, since a --scope-file is expected
+    to go stale as the library gets cleaned up.
+
+    Args:
+        paths (list): Raw path strings, e.g. from read_scoped_album_paths
+            (either flavor -- classical's in standardize.py, or this
+            module's popular-flavored one below).
+
+    Returns:
+        list: Deduplicated, sorted album folder paths.
+    """
+    albums = set()
+    for index, path in enumerate(tqdm(paths, desc="Finding albums", unit="path"), start=1):
+        albums.update(find_album_folders_quiet(path))
+        if index % ALBUM_MILESTONE_INTERVAL == 0:
+            logger.info(f"Resolved {index} of {len(paths)} scoped path(s) so far...")
+    return sorted(albums)
+
+
+def read_scoped_album_paths(file_list_path):
+    """
+    Read a popular report CSV (any status, any row type) and return the
+    unique 'path' values it lists, for --scope-file.
+
+    Every row type's path is a valid scan root: an 'album' row's path is
+    an album folder itself; a 'grouping-folder' or 'artist-folder' row's
+    path is an ancestor that can hold more than one album folder; an
+    'album-collision' row's path is one of the colliding album folders.
+    find_album_folders_under_paths resolves each into actual album
+    folders, so this just needs to gather the raw list. Classical's CSV
+    shapes 'path' differently per row type, so it has its own same-named
+    function in standardize.py instead of this one.
+
+    Args:
+        file_list_path (str): Path to a popular report CSV.
+
+    Returns:
+        list: Unique, non-empty path strings, in the order first seen.
+    """
+    seen = []
+    with open(file_list_path, 'r', encoding='utf-8-sig') as csvfile:
+        reader = csv.DictReader(csvfile)
+        for row in reader:
+            path = (row.get('path') or '').strip()
+            if path and path not in seen:
+                seen.append(path)
+    return seen
 
 KEEP_FILE_EXTENSIONS = ('.flac', '.cue', '.log', '.pdf')
 

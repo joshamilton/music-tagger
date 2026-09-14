@@ -16,10 +16,10 @@ import pytest
 from src.utils import (
     album_folder_for_file, filenames_match,
     get_all_tag_values, get_audio_md5, get_repo_root, get_tag,
-    has_untrimmed_whitespace, is_missing_checksum, load_album_list, map_albums,
-    normalize_nfc, parse_disc_number, parse_track_number, rename_case_only,
-    repair_missing_checksum, setup_logging, strip_whitespace_defect, track_pad_width,
-    walk_with_progress, write_album_list,
+    has_untrimmed_whitespace, is_missing_checksum, load_album_list, load_file_list,
+    map_albums, normalize_nfc, parse_disc_number, parse_track_number, rename_case_only,
+    repair_missing_checksum, run_in_pool, setup_logging, strip_whitespace_defect,
+    track_pad_width, walk_with_progress, write_album_list, write_file_list,
 )
 
 from tests.conftest import FakeAudio, FakeCompletedProcess, make_flac_side_effect, mock_sox_failure, mock_sox_success
@@ -359,6 +359,60 @@ def test_walk_with_progress_dirnames_pruning_still_works(tmp_path):
     assert str(tmp_path / "skip" / "nested") not in visited
 
 ################################################################################
+### find_album_folders / find_album_folders_quiet / is_album_folder
+################################################################################
+
+from src.utils import find_album_folders, find_album_folders_quiet, is_album_folder
+
+
+def test_find_album_folders_deduplicates_repeated_walk_entries(tmp_path, mocker):
+    # a directory walk should never yield the same path twice, but a
+    # network share can (a bind mount, an alias, a listing glitch), and
+    # every downstream consumer (a dry-run report, a live rename) assumes
+    # one entry per unique album folder -- a repeated entry would
+    # otherwise become a duplicate row and, in a live rename, a second
+    # attempt on an already-moved source.
+    album = tmp_path / "Artist" / "[1959] Album"
+    album.mkdir(parents=True)
+    (album / "01.flac").write_text("dummy")
+
+    def fake_walk(*_args, **_kwargs):
+        yield str(tmp_path), ["Artist"], []
+        yield str(tmp_path / "Artist"), ["[1959] Album"], []
+        yield str(album), [], ["01.flac"]
+        yield str(album), [], ["01.flac"]  # the same folder, listed twice
+
+    mocker.patch('src.utils.walk_with_progress', side_effect=fake_walk)
+
+    assert find_album_folders(str(tmp_path)) == [str(album)]
+
+
+def test_find_album_folders_quiet_finds_the_same_albums_with_no_progress_bar(tmp_path, mocker):
+    album = tmp_path / "Artist" / "[1959] Album"
+    album.mkdir(parents=True)
+    (album / "01.flac").write_text("dummy")
+    walk_spy = mocker.patch('src.utils.walk_with_progress')
+
+    assert find_album_folders_quiet(str(tmp_path)) == [str(album)]
+    walk_spy.assert_not_called()
+
+
+def test_is_album_folder_with_listing_does_no_io_for_a_plain_album(tmp_path, mocker):
+    listdir_spy = mocker.spy(os, 'listdir')
+    assert is_album_folder(str(tmp_path / "X"), ["01.flac", "02.flac"], []) is True
+    assert is_album_folder(str(tmp_path / "X"), ["cover.jpg"], []) is False
+    listdir_spy.assert_not_called()
+
+
+def test_is_album_folder_with_listing_checks_disc_children_only_when_disc_like(tmp_path):
+    album = tmp_path / "Box"
+    disc = album / "Disc 1"
+    disc.mkdir(parents=True)
+    (disc / "01.flac").write_text("dummy")
+    assert is_album_folder(str(album), [], ["Disc 1"]) is True
+    assert is_album_folder(str(album), [], ["Artwork"]) is False
+
+################################################################################
 ### map_albums / album-list cache
 ################################################################################
 
@@ -398,6 +452,44 @@ def test_write_then_load_album_list_round_trips(tmp_path):
 
 def test_load_album_list_missing_file_is_empty(tmp_path):
     assert load_album_list(str(tmp_path / "nope.txt")) == []
+
+
+def test_write_then_load_file_list_round_trips(tmp_path):
+    a = tmp_path / "a.flac"
+    b = tmp_path / "b.flac"
+    a.write_text("x")
+    b.write_text("x")
+    gone = tmp_path / "gone.flac"
+    out = tmp_path / "files.txt"
+
+    write_file_list(str(out), [str(b), str(a), str(gone)])
+    loaded = load_file_list(str(out))
+
+    assert loaded == sorted([str(a), str(b)])  # missing path dropped
+
+
+def test_load_file_list_missing_file_is_empty(tmp_path):
+    assert load_file_list(str(tmp_path / "nope.txt")) == []
+
+
+def test_run_in_pool_serial_and_threaded_agree():
+    items = [f"item{n}" for n in range(50)]
+
+    def work(item):
+        return item.upper()
+
+    serial = run_in_pool(items, work, jobs=1, desc="X", unit="thing")
+    threaded = run_in_pool(items, work, jobs=8, desc="X", unit="thing")
+    assert sorted(serial) == sorted(threaded) == sorted(i.upper() for i in items)
+
+
+def test_run_in_pool_milestone_logging(caplog):
+    items = [str(n) for n in range(25)]
+    with caplog.at_level(logging.INFO):
+        run_in_pool(items, lambda p: p, jobs=1, desc="Work", unit="thing",
+                    milestone_every=10, milestone_logger=logging.getLogger("t"))
+    milestones = [m for m in caplog.messages if "of 25 done" in m]
+    assert milestones == ["Work: 10 of 25 done...", "Work: 20 of 25 done..."]
 
 ################################################################################
 ### scan_album_tree

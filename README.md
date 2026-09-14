@@ -167,10 +167,19 @@ This will:
 - Add a default padding block so later tag writes stay fast
 - Write `rename.txt`, `delete.txt`, `busy.txt`, `tags.csv`, and `padding.csv` to `--dir`, listing what was changed (or, with `--dry-run`, what would be changed)
 
+#### Speed on a large library
+
+- `--jobs N` (default 6) scans and fixes FLAC files in parallel, and renames/deletes non-music files in parallel
+- `--file-list-out path.txt` writes every file path found this run, one per line
+- `--file-list path.txt` on a later run reads that file and skips the discovery walk of `--dir`. Since it's a snapshot of what the tree looked like when it was written, a file added to the library afterward won't be seen until a plain walk (no `--file-list`) is run again
+
 Arguments:
 - `--library-type`: `classical` or `popular` (required)
 - `--dir`: Directory to scan for files (required)
 - `--dry-run`: Generate a report without making changes
+- `--file-list`: Text file of paths from an earlier `--file-list-out`; skips the discovery walk
+- `--file-list-out`: Write the discovered file paths, one per line, to this file
+- `--jobs`: Parallel threads for scanning and fixing files (default 6). `--jobs 1` runs serially
 
 ### Remove FLAC
 Deletes FLAC, log, cue, accurip, playlist (`.m3u`/`.m3u8`), and image (`.jpg`/`.png`/`.tif`/`.bmp`) files, leaving behind only the mp3s.
@@ -394,9 +403,7 @@ To run `apply` mode:
 1. Review every row whose `status` is `flagged`
 2. Pick a value (`new_grouping`, or `new_artist` vs `new_albumartist` for the artist case) and set `status` to `planned`. Anything not `planned` is skipped.
 
-**Faster re-runs**
-
-On a large library, most of a run is re-confirming albums that need nothing. `--scope-file` takes a previous report, and checks only album folders listed in the file.
+On a large library, most of a run is re-confirming albums that need nothing. `--scope-file` takes a previous report and checks only the album folders its rows point at -- see "Speed on a large library" below.
 
 #### How fixes are applied
 The following violations are fixed automatically:
@@ -429,6 +436,7 @@ An album is blocked by any of:
 - `--jobs N` (default 6) analyzes albums in parallel
 - `--album-list-out path.txt` writes the discovered album folder paths, one per line
 - `--album-list path.txt` on a later run reads that file and skips the discovery walk of `--dir`
+- `--scope-file path.csv` takes a previous report from this same command (`--dry-run` or a live run's leftover-review CSV) and replaces the walk over `--dir` with just the album folders its rows point at. In classical's report, that means resolving each row's `path`/`original_name`/`type` back to the album folder it belongs to; in popular's report, each row's `path` is already a usable scan root. Run an occasional plain walk (no `--scope-file`) to catch anything elsewhere in the library
 
 #### Arguments
 
@@ -437,7 +445,7 @@ An album is blocked by any of:
 - `--dry-run`: Write the full report and change nothing. Requires `--output-file`
 - `--output-file`: Report CSV path. Required with `--dry-run` and for a live run. With `--dry-run` it is the full plan. On a live run it is the leftover items that still need manual review
 - `--file-list`: Apply a reviewed report CSV (both libraries), or a reviewed tag CSV (classical only for now). A rename-plan apply writes no report; a classical tag CSV apply writes one, like a live run, so it also needs `--output-file`
-- `--scope-file`: Popular only, with `--dry-run` or a bare `--dir` live run: a CSV with a `path` column whose paths replace the walk over `--dir`. Not with `--file-list`
+- `--scope-file`: Either library type, with `--dry-run` or a bare `--dir` live run: a CSV (typically a previous report from this same command) whose rows replace the walk over `--dir`. Not with `--file-list`
 - `--jobs`: Parallel threads (default 6). `--jobs 1` runs serially
 - `--album-list-out`: Write the discovered album folder paths, one per line, to this file
 - `--album-list`: Read album folder paths from this file and skip the discovery walk
