@@ -14,6 +14,7 @@ from mutagen.flac import Padding
 
 from src.cleanup import (
     apply_flac_fixes,
+    discover_files,
     run,
     scan_flac_files,
     write_padding_report,
@@ -329,3 +330,34 @@ def test_run_file_list_skips_discovery_and_uses_cached_paths(tmp_path, mocker):
     with open(tmp_path / "tags.csv", newline='', encoding='utf-8-sig') as f:
         rows = list(csv.DictReader(f))
     assert rows == [{'path': str(track), 'tag': 'ENCODER'}]
+
+################################################################################
+### discover_files: Synology @eaDir exclusion
+################################################################################
+
+def test_discover_files_skips_synology_eadir(tmp_path):
+    # Synology mirrors every indexed folder into a hidden @eaDir sibling
+    # full of sidecar files (e.g. "Track.flac@SynoResource"); none of it is
+    # library content and it must never be walked or reported as a delete
+    # candidate.
+    track = tmp_path / "01 - Track.flac"
+    track.write_text("dummy")
+    eadir = tmp_path / "@eaDir"
+    eadir.mkdir()
+    (eadir / "01 - Track.flac@SynoResource").write_text("dummy")
+
+    assert discover_files(str(tmp_path)) == [str(track)]
+
+
+def test_run_dry_run_delete_report_excludes_synology_eadir(tmp_path):
+    track = tmp_path / "01 - Track.flac"
+    track.write_text("dummy")
+    eadir = tmp_path / "@eaDir"
+    eadir.mkdir()
+    (eadir / "01 - Track.flac@SynoResource").write_text("dummy")
+
+    run(Namespace(dir=str(tmp_path), dry_run=True, library_type='classical',
+                  file_list=None, file_list_out=None))
+
+    delete_report = (tmp_path / "delete.txt").read_text()
+    assert "@eaDir" not in delete_report

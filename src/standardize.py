@@ -41,6 +41,7 @@ from utils import (
     load_album_list,
     map_albums,
     parse_disc_number,
+    prune_excluded_dirs,
     rename_within,
     same_fs_object,
     sanitize_path_component,
@@ -191,7 +192,8 @@ def collect_track_tags(album_path):
         list: Dicts with keys year, album, orchestra, conductor, soloists.
     """
     tracks = []
-    for dirpath, _dirnames, filenames in os.walk(album_path):
+    for dirpath, dirnames, filenames in os.walk(album_path):
+        prune_excluded_dirs(dirnames)
         for name in sorted(filenames):
             if not name.lower().endswith('.flac'):
                 continue
@@ -215,7 +217,8 @@ def collect_track_tags_and_disc_records(album_path):
     """
     track_tags = []
     disc_records = []
-    for dirpath, _dirnames, filenames in os.walk(album_path):
+    for dirpath, dirnames, filenames in os.walk(album_path):
+        prune_excluded_dirs(dirnames)
         rel = os.path.relpath(dirpath, album_path)
         disc_folder = None if rel == os.curdir else rel.split(os.sep)[0]
         for name in sorted(filenames):
@@ -1102,7 +1105,8 @@ def _collect_and_normalize_album(album_path):
     track_tags = []
     records = []         # normalized per-track dicts for build_disc_track_input
     errors = []
-    for dirpath, _dirnames, filenames in os.walk(album_path):
+    for dirpath, dirnames, filenames in os.walk(album_path):
+        prune_excluded_dirs(dirnames)
         rel = os.path.relpath(dirpath, album_path)
         disc_folder = None if rel == os.curdir else rel.split(os.sep)[0]
         for name in sorted(filenames):

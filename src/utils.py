@@ -38,6 +38,18 @@ logger = logging.getLogger(__name__)
 TRACK_MILESTONE_INTERVAL = 1000
 ALBUM_MILESTONE_INTERVAL = 100
 
+# Synology DSM auto-creates this in every folder it indexes; it holds
+# NAS-internal thumbnails/metadata/EA sidecars, never library content.
+EXCLUDED_DIR_NAMES = frozenset({'@eaDir'})
+
+def prune_excluded_dirs(dirnames):
+    """Drop Synology system dirs from a topdown os.walk dirnames list, in place."""
+    dirnames[:] = [d for d in dirnames if d not in EXCLUDED_DIR_NAMES]
+
+def filter_excluded_dirs(names):
+    """Drop Synology system dir names from an os.listdir() result."""
+    return [n for n in names if n not in EXCLUDED_DIR_NAMES]
+
 def get_repo_root():
     """
     Get the absolute path to the repository root (the parent of src/).
@@ -101,7 +113,8 @@ def find_flac_files(search_dir):
     """
     flac_files = []
     with tqdm(desc="Finding FLAC files", unit="file") as pbar:
-        for dirpath, _, filenames in os.walk(search_dir):
+        for dirpath, dirnames, filenames in os.walk(search_dir):
+            prune_excluded_dirs(dirnames)
             for file in filenames:
                 if file.lower().endswith('.flac'):
                     flac_files.append(os.path.join(dirpath, file))
@@ -118,7 +131,8 @@ def walk_with_progress(search_dir, desc, unit="folder"):
     Yields the same (dirpath, dirnames, filenames) tuples as os.walk,
     including the same dirnames list instance os.walk uses internally, so
     callers can still prune traversal by mutating it in place
-    (dirnames[:] = ...).
+    (dirnames[:] = ...). Synology's @eaDir is pruned here, before yielding,
+    since no caller ever wants to see it.
 
     Args:
         search_dir (str): Directory to walk.
@@ -130,6 +144,7 @@ def walk_with_progress(search_dir, desc, unit="folder"):
     """
     with tqdm(desc=desc, unit=unit) as pbar:
         for dirpath, dirnames, filenames in os.walk(search_dir):
+            prune_excluded_dirs(dirnames)
             pbar.update(1)
             yield dirpath, dirnames, filenames
 
@@ -401,7 +416,7 @@ AUDIO_EXTENSIONS = {'.flac', '.ape', '.wv', '.wav', '.iso', '.m4a'}
 def has_audio_files(directory):
     """Return True if directory directly contains at least one audio file."""
     try:
-        for entry in os.listdir(directory):
+        for entry in filter_excluded_dirs(os.listdir(directory)):
             if os.path.splitext(entry)[1].lower() in AUDIO_EXTENSIONS:
                 return True
     except OSError:
@@ -412,7 +427,7 @@ def has_audio_files(directory):
 def has_flac_files(directory):
     """Return True if directory directly contains at least one .flac file."""
     try:
-        for entry in os.listdir(directory):
+        for entry in filter_excluded_dirs(os.listdir(directory)):
             if entry.lower().endswith('.flac'):
                 return True
     except OSError:
@@ -432,7 +447,7 @@ def find_disc_children(album_path):
     """
     children = []
     try:
-        entries = os.listdir(album_path)
+        entries = filter_excluded_dirs(os.listdir(album_path))
     except OSError:
         return children
 
@@ -509,6 +524,7 @@ def find_album_folders_quiet(root_dir):
     """
     albums = []
     for dirpath, dirnames, filenames in os.walk(root_dir):
+        prune_excluded_dirs(dirnames)
         if is_album_folder(dirpath, filenames, dirnames):
             albums.append(dirpath)
             dirnames[:] = [d for d in dirnames if parse_disc_number(d) is None]
@@ -589,7 +605,8 @@ KEEP_FILE_EXTENSIONS = ('.flac', '.cue', '.log', '.pdf')
 
 def _dir_contains_keep_file(path):
     """True if path holds a .flac/.cue/.log/.pdf file anywhere inside it."""
-    for _dirpath, _dirnames, filenames in os.walk(path):
+    for _dirpath, dirnames, filenames in os.walk(path):
+        prune_excluded_dirs(dirnames)
         if any(name.lower().endswith(KEEP_FILE_EXTENSIONS) for name in filenames):
             return True
     return False
@@ -617,6 +634,7 @@ def scan_album_tree(album_path):
     subfolders = {}
     cue_log_by_dir = {}
     for dirpath, dirnames, filenames in os.walk(album_path):
+        prune_excluded_dirs(dirnames)
         rel = os.path.relpath(dirpath, album_path)
         is_album_root = rel == os.curdir
         is_immediate = (not is_album_root) and (os.sep not in rel)
@@ -667,7 +685,7 @@ def album_subfolder_keepmap(album_path):
     """
     result = {}
     try:
-        entries = sorted(os.listdir(album_path))
+        entries = sorted(filter_excluded_dirs(os.listdir(album_path)))
     except OSError:
         return result
     for name in entries:

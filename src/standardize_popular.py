@@ -74,6 +74,7 @@ from standardize import (
 )
 from utils import (
     ALBUM_MILESTONE_INTERVAL,
+    filter_excluded_dirs,
     find_album_folders,
     find_album_folders_quiet,
     find_album_folders_under_paths,
@@ -83,6 +84,7 @@ from utils import (
     load_album_list,
     map_albums,
     normalize_nfc,
+    prune_excluded_dirs,
     read_scoped_album_paths,
     rename_case_only,
     same_fs_object,
@@ -246,7 +248,7 @@ def _listdir_dirs_nfc(path):
     """
     try:
         return sorted(
-            normalize_nfc(entry) for entry in os.listdir(path)
+            normalize_nfc(entry) for entry in filter_excluded_dirs(os.listdir(path))
             if os.path.isdir(os.path.join(path, entry))
         )
     except OSError:
@@ -1296,7 +1298,7 @@ def cleanup_empty_ancestors(start_dir, root_dir):
         if library_scope_depth(current, root_dir) <= 1:
             return
         try:
-            entries = os.listdir(current)
+            entries = filter_excluded_dirs(os.listdir(current))
         except OSError:
             return
         if [e for e in entries if e != DS_STORE]:
@@ -1432,7 +1434,7 @@ def apply_grouping_rename(row, root_dir, schema):
         return [f"destination already exists and is not a folder: {new_path}"]
 
     errors = []
-    for child in sorted(os.listdir(src)):
+    for child in sorted(filter_excluded_dirs(os.listdir(src))):
         child_src = os.path.join(src, child)
         if child == DS_STORE:
             try:
@@ -1493,12 +1495,13 @@ def apply_artist_retag(row, root_dir):
     else:
         album_artist_value = normalize_nfc(new_albumartist)
 
-    flac_paths = sorted(
-        os.path.join(dirpath, name)
-        for dirpath, _dirnames, filenames in os.walk(src)
-        for name in filenames
-        if name.lower().endswith('.flac')
-    )
+    flac_paths = []
+    for dirpath, dirnames, filenames in os.walk(src):
+        prune_excluded_dirs(dirnames)
+        for name in filenames:
+            if name.lower().endswith('.flac'):
+                flac_paths.append(os.path.join(dirpath, name))
+    flac_paths.sort()
     errors = []
     changed = 0
     for index, path in enumerate(tqdm(flac_paths, desc="Retagging artist", unit="file"), start=1):
@@ -1591,12 +1594,13 @@ def apply_tag_whitespace_cleanup(album_path, clean_identity, clean_album):
     if not (clean_identity or clean_album):
         return []
 
-    flac_paths = sorted(
-        os.path.join(dirpath, name)
-        for dirpath, _dirnames, filenames in os.walk(album_path)
-        for name in filenames
-        if name.lower().endswith('.flac')
-    )
+    flac_paths = []
+    for dirpath, dirnames, filenames in os.walk(album_path):
+        prune_excluded_dirs(dirnames)
+        for name in filenames:
+            if name.lower().endswith('.flac'):
+                flac_paths.append(os.path.join(dirpath, name))
+    flac_paths.sort()
     errors = []
     for path in flac_paths:
         try:

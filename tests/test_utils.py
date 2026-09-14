@@ -397,6 +397,18 @@ def test_find_album_folders_quiet_finds_the_same_albums_with_no_progress_bar(tmp
     walk_spy.assert_not_called()
 
 
+def test_find_album_folders_does_not_descend_into_synology_eadir(tmp_path):
+    album = tmp_path / "Artist" / "[1959] Album"
+    album.mkdir(parents=True)
+    (album / "01.flac").write_text("dummy")
+    eadir = tmp_path / "Artist" / "@eaDir"
+    eadir.mkdir()
+    (eadir / "01.flac@SynoResource").write_text("dummy")
+
+    assert find_album_folders(str(tmp_path)) == [str(album)]
+    assert find_album_folders_quiet(str(tmp_path)) == [str(album)]
+
+
 def test_is_album_folder_with_listing_does_no_io_for_a_plain_album(tmp_path, mocker):
     listdir_spy = mocker.spy(os, 'listdir')
     assert is_album_folder(str(tmp_path / "X"), ["01.flac", "02.flac"], []) is True
@@ -536,3 +548,19 @@ def test_scan_album_tree_multi_disc_and_keep_subfolder(tmp_path):
     assert cue_log_by_dir[str(d1)] == (["img.cue"], [])
     assert cue_log_by_dir[str(d2)] == ([], [])
     assert str(bonus) not in cue_log_by_dir  # not a disc folder
+
+
+def test_scan_album_tree_ignores_synology_eadir(tmp_path):
+    # Synology mirrors every folder it indexes into a hidden @eaDir sibling;
+    # it must never show up as a bogus non-disc subfolder of the album.
+    album = tmp_path / "Album"
+    album.mkdir()
+    (album / "01 - A.flac").write_text("x")
+    eadir = album / "@eaDir"
+    eadir.mkdir()
+    (eadir / "01 - A.flac@SynoResource").write_text("x")
+
+    flac_files, subfolders, _cue_log_by_dir = scan_album_tree(str(album))
+
+    assert [name for _d, name in flac_files] == ["01 - A.flac"]
+    assert "@eaDir" not in subfolders

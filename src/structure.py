@@ -33,6 +33,8 @@ from fpdf import FPDF # 2: create a PDF from images
 from pypdf import PdfReader, PdfWriter # 3: merge / inspect / rewrite PDFs
 from tqdm import tqdm
 
+from utils import EXCLUDED_DIR_NAMES, filter_excluded_dirs, prune_excluded_dirs
+
 logger = logging.getLogger(__name__)
 
 ################################################################################
@@ -53,7 +55,8 @@ def collect_files(directory, valid_extensions):
     image_files = []
     pdf_files = []
 
-    for root, _, files in os.walk(directory):
+    for root, dirnames, files in os.walk(directory):
+        prune_excluded_dirs(dirnames)
         for file in sorted(files):
             ext = os.path.splitext(file)[1].lower()
             if ext in valid_extensions:
@@ -401,11 +404,11 @@ def identify_and_map_disc_folders(directory):
     audio_extensions = {'.flac', '.ape', '.wv', '.wav', '.iso', '.m4a'}
 
     # Walk through the directory to identify folders
-    for folder_name in sorted(os.listdir(directory)):
+    for folder_name in sorted(filter_excluded_dirs(os.listdir(directory))):
         folder_path = os.path.join(directory, folder_name)
         if os.path.isdir(folder_path):
             # Check if the folder contains .flac files
-            contains_audio = any(file.lower().endswith(ext) for ext in audio_extensions for file in os.listdir(folder_path))
+            contains_audio = any(file.lower().endswith(ext) for ext in audio_extensions for file in filter_excluded_dirs(os.listdir(folder_path)))
             if contains_audio:
                 # Extract disc number if the folder name matches any disc name pattern
                 disc_number = None
@@ -480,7 +483,8 @@ def cleanup_directory(subdirectory_path, dry_run, writer):
     files_to_keep = {".pdf", ".log", ".cue", ".flac", ".ape", ".wv", ".wav"}
 
     # Remove miscellaneous files
-    for root, _, files in os.walk(subdirectory_path):
+    for root, dirnames, files in os.walk(subdirectory_path):
+        prune_excluded_dirs(dirnames)
         for file in files:
             file_path = os.path.join(root, file)
             if not any(file.lower().endswith(ext) for ext in files_to_keep):
@@ -498,6 +502,8 @@ def cleanup_directory(subdirectory_path, dry_run, writer):
     # Remove empty directories
     for root, dirs, _ in os.walk(subdirectory_path, topdown=False):  # Process subdirectories first
         for dir_name in dirs:
+            if dir_name in EXCLUDED_DIR_NAMES:  # Never touch Synology's own system dirs
+                continue
             dir_path = os.path.join(root, dir_name)
             if not os.listdir(dir_path):  # Check if the directory is empty
                 if dry_run:
@@ -526,7 +532,7 @@ def run(args):
     output_csv = args.output_csv or os.path.join(args.dir, "output.csv")
 
     # Get the list of subdirectories
-    subdirectories = [os.path.join(args.dir, subdirectory) for subdirectory in sorted(os.listdir(args.dir)) if os.path.isdir(os.path.join(args.dir, subdirectory))]
+    subdirectories = [os.path.join(args.dir, subdirectory) for subdirectory in sorted(filter_excluded_dirs(os.listdir(args.dir))) if os.path.isdir(os.path.join(args.dir, subdirectory))]
 
     # Open the CSV file for writing
     with open(output_csv, mode='w', newline='', encoding='utf-8-sig') as csv_file:

@@ -953,6 +953,13 @@ def test_find_genre_folder_problems_no_rows_for_allowed_folders(tmp_path):
     (tmp_path / "Jazz" / "Bebop").mkdir(parents=True)
     assert find_genre_folder_problems(str(tmp_path), str(tmp_path), SCHEMA) == []
 
+def test_find_genre_folder_problems_ignores_synology_eadir(tmp_path):
+    # Synology creates a hidden @eaDir sibling in the library root; it must
+    # never be reported as an invalid Super-Genre folder.
+    (tmp_path / "Jazz" / "Bebop").mkdir(parents=True)
+    (tmp_path / "@eaDir").mkdir()
+    assert find_genre_folder_problems(str(tmp_path), str(tmp_path), SCHEMA) == []
+
 def test_find_genre_folder_problems_scoped_to_one_super_genre_folder(tmp_path):
     # scan_dir is itself the "Hip-Hop, Rap" Super-Genre folder (root_dir is
     # its parent): only its own children are checked against its allowed
