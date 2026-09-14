@@ -16,6 +16,12 @@ from argparse import Namespace
 import pytest
 
 import src.standardize_popular as _sp
+# Bare import, not src.utils: src/standardize_popular.py itself does
+# `from utils import ...` (per pytest.ini's pythonpath=src), so its internal
+# calls resolve via sys.modules['utils'] -- a different module object from
+# sys.modules['src.utils']. Patching the latter would silently miss calls
+# made from inside utils.py's own functions.
+import utils as _utils
 from src.popular import PopularPath, decompose_popular_track_path
 from src.schema import get_schema
 from src.standardize import find_album_folders
@@ -1598,7 +1604,11 @@ def test_run_dry_run_with_scope_file_only_checks_scoped_albums(tmp_path, mocker)
         str(out_of_scope): _genre_audio('Cool Jazz', artist='Coltrane, John', date='1959', album='C'),
     }
     mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
-    spy = mocker.spy(_sp, 'find_album_folders_quiet')
+    # find_album_folders_under_paths (utils.py) is what actually walks each
+    # scoped path via find_album_folders_quiet -- both live in utils.py, so
+    # the call is only visible by spying on that module, not _sp's imported
+    # reference to it.
+    spy = mocker.spy(_utils, 'find_album_folders_quiet')
 
     scope_file = tmp_path / "scope.csv"
     _write_report(scope_file, [{'type': 'album', 'path': str(in_scope.parent), 'status': 'flagged'}])
@@ -1840,10 +1850,13 @@ def test_apply_grouping_rename_missing_source(tmp_path):
 def test_apply_grouping_rename_case_only_destination_uses_rename_case_only(tmp_path, mocker):
     src = tmp_path / "Jazz" / "Bebop" / "Artist" / "Tribute"
     src.mkdir(parents=True)
-    # Pre-existing folder differs only by case from the computed new_path
-    # ("Compilation") -- on a case-insensitive share this is the same file.
-    (tmp_path / "Jazz" / "Bebop" / "Artist" / "compilation").mkdir(parents=True)
     computed_new_path = tmp_path / "Jazz" / "Bebop" / "Artist" / "Compilation"
+    # Real destination folder, so os.path.exists(new_path) is true on any
+    # OS -- same_fs_object is mocked below to simulate the case-insensitive
+    # "differs only by case" scenario, so the test doesn't need to depend
+    # on the actual filesystem's own case-folding behavior (case-sensitive
+    # on Linux CI, case-insensitive by default on macOS/APFS).
+    computed_new_path.mkdir(parents=True)
 
     mocker.patch('src.standardize_popular.same_fs_object', return_value=True)
     rename_mock = mocker.patch('src.standardize_popular.rename_case_only', return_value=[])
@@ -2931,7 +2944,11 @@ def test_run_live_with_scope_file_only_renames_scoped_album(tmp_path, mocker):
                                         date='1965', album='A Love Supreme'),
     }
     mocker.patch('src.standardize_popular.FLAC', side_effect=lambda p: audios[p])
-    spy = mocker.spy(_sp, 'find_album_folders_quiet')
+    # find_album_folders_under_paths (utils.py) is what actually walks each
+    # scoped path via find_album_folders_quiet -- both live in utils.py, so
+    # the call is only visible by spying on that module, not _sp's imported
+    # reference to it.
+    spy = mocker.spy(_utils, 'find_album_folders_quiet')
 
     scope_file = tmp_path / "scope.csv"
     _write_report(scope_file, [{'type': 'album', 'path': str(in_scope), 'status': 'flagged'}])

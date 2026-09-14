@@ -47,7 +47,7 @@ def test_main_writes_log_file_at_explicit_log_file_path(tmp_path, monkeypatch):
     assert log_file.is_file()
     content = log_file.read_text()
     assert "Scanning directory for files to process..." in content
-    assert "Tag cleanup complete." in content
+    assert "Fixed 0 disallowed tag(s) and 0 missing padding block(s) across 0 file(s)." in content
 
 @pytest.fixture
 # Create a temporary directory, input Excel file, and output Excel file path
@@ -253,7 +253,9 @@ def test_validate_inputs_standardize_scope_file_missing_rejected(setup_directori
     with pytest.raises(ValueError, match="Invalid or missing --scope-file"):
         validate_inputs(args)
 
-def test_validate_inputs_standardize_scope_file_requires_popular(setup_directories_and_files):
+def test_validate_inputs_standardize_scope_file_valid_for_classical(setup_directories_and_files):
+    # --scope-file is supported by both library types (see plan-harmonize.md
+    # section 9); classical accepts it the same as popular.
     valid_dir, _, output_excel = setup_directories_and_files
     scope_file = output_excel.parent / "scope.csv"
     scope_file.write_text("type,path,status\n")
@@ -261,8 +263,7 @@ def test_validate_inputs_standardize_scope_file_requires_popular(setup_directori
                      dir=str(valid_dir), file_list=None, dry_run=False,
                      output_file=str(output_excel.parent / "review.csv"),
                      scope_file=str(scope_file))
-    with pytest.raises(ValueError, match="--scope-file supports only"):
-        validate_inputs(args)
+    validate_inputs(args)
 
 def test_validate_inputs_standardize_scope_file_rejects_file_list(setup_directories_and_files):
     valid_dir, _, output_excel = setup_directories_and_files
