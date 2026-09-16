@@ -42,6 +42,22 @@ ALBUM_MILESTONE_INTERVAL = 100
 # NAS-internal thumbnails/metadata/EA sidecars, never library content.
 EXCLUDED_DIR_NAMES = frozenset({'@eaDir'})
 
+YEAR_PATTERN = re.compile(r'\d{4}')
+
+def earliest_year(year_values):
+    """
+    Return the earliest 4-digit year string from a list of year tag
+    values. Shared by classical (Year Recorded) and popular (DATE).
+    """
+    years = []
+    for value in year_values:
+        if not value:
+            continue
+        years.extend(YEAR_PATTERN.findall(value))
+    if not years:
+        return None
+    return min(years)
+
 def prune_excluded_dirs(dirnames):
     """Drop Synology system dirs from a topdown os.walk dirnames list, in place."""
     dirnames[:] = [d for d in dirnames if d not in EXCLUDED_DIR_NAMES]

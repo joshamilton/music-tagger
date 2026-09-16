@@ -14,7 +14,7 @@ import unicodedata
 import pytest
 
 from src.utils import (
-    album_folder_for_file, filenames_match,
+    album_folder_for_file, earliest_year, filenames_match,
     get_all_tag_values, get_audio_md5, get_repo_root, get_tag,
     has_untrimmed_whitespace, is_missing_checksum, load_album_list, load_file_list,
     map_albums, normalize_nfc, parse_disc_number, parse_track_number, rename_case_only,
@@ -46,6 +46,15 @@ def test_get_audio_md5_formats_as_32_char_hex():
 def test_is_missing_checksum():
     assert is_missing_checksum('0' * 32) is True
     assert is_missing_checksum('a' * 32) is False
+
+################################################################################
+### earliest_year
+################################################################################
+
+def test_earliest_year():
+    assert earliest_year(["1960-1967", "1970"]) == "1960"
+    assert earliest_year(["1978"]) == "1978"
+    assert earliest_year([None, ""]) is None
 
 ################################################################################
 ### filenames_match / normalize_nfc

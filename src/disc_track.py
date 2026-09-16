@@ -9,10 +9,17 @@
 ###   - flag_reasons: human-readable strings for the dry-run report
 ###   - plan:         a DiscTrackPlan of the corrections
 ###
-### apply_disc_track_plan() is the one function here that touches the
-### filesystem: it applies a DiscTrackPlan to an album on a --live run,
-### shared by the popular and classical libraries. See
-### plan-popular-standardize-live.md.
+### apply_disc_folder_renames() and apply_subfolder_deletions() are the
+### filesystem-touching appliers for a DiscTrackPlan's folder-level
+### changes, shared by the popular and classical libraries.
+###
+### stage_disc_number(), stage_track_number(), and rename_track_file() are
+### the per-file primitives a caller's own live-mode loop uses to apply a
+### plan's tag_targets/pad_targets: the two stage_* functions mutate an
+### already-open FLAC in place without saving, so a caller can interleave
+### other tag edits (Soloists normalization, whitespace trim, TitleCase)
+### in the same open-and-save; rename_track_file() renames one track file
+### on disk to match its (now staged) TrackNumber.
 ###
 ### Rules (requirements.md, "An album may have multiple 'DISC's"):
 ###   - every subfolder of an album is a disc folder named exactly
@@ -35,7 +42,7 @@
 ###   - leading/trailing whitespace on a raw DISCNUMBER / TRACKNUMBER
 ###     value is its own flag
 ###
-### Live-mode tiers (plan-popular-standardize-live.md section 3):
+### Live-mode tiers:
 ###   Tier 1 (always, even on a blocked album): zero-pad TRACKNUMBER and
 ###     rename the track file to match; rename a disc folder whose target
 ###     name is unambiguous (padding, a "CD"/"Disk" prefix, or a trailing
@@ -65,10 +72,9 @@ import shutil
 import uuid
 from dataclasses import dataclass, field
 
-from mutagen.flac import FLAC
-
 from utils import (
     album_subfolder_keepmap,
+    filenames_match,
     get_tag,
     has_untrimmed_whitespace,
     parse_disc_number,
@@ -100,7 +106,6 @@ _COMBINED_LEADING_RE = re.compile(
 _PAREN_WRAPPED_RE = re.compile(r'^[(\[].*[)\]]$')
 
 # A track filename that leads with its number: "07 - Title.flac".
-# Mirrors standardize.TRACK_FILE_PATTERN.
 _TRACK_FILE_RE = re.compile(r'^(\d+)( - .*)$')
 
 # The "TRACKNUMBER is not padded" reason. A live run pads every album
@@ -734,59 +739,6 @@ def _check_tracknumber(tracks, by_folder, disc_like, multi_disc, reasons, plan):
 ### Apply (the only filesystem-touching part of this module)
 ################################################################################
 
-def apply_disc_track_plan(album_path, plan, tier1_only=False):
-    """
-    Apply a DiscTrackPlan to one album on disk.
-
-    Order (inside-out, so every path stays valid until its own step):
-      1. tag writes -- TRACKNUMBER padding (always) plus, when not
-         tier1_only, DISCNUMBER set/strip and per-disc renumbering
-      2. rename each "NN - Title.flac" file to match its final TRACKNUMBER
-      3. rename disc folders to canonical "Disc N" (two-phase, so a
-         "Disc 01" <-> "Disc 1" swap works) -- safe even when tier1_only,
-         see apply_disc_folder_renames
-      4. (tier1_only stops here)
-      5. delete the non-disc subfolders in subfolder_deletions
-
-    Args:
-        album_path (str): Path to the album folder.
-        plan (DiscTrackPlan): from analyze_disc_track.
-        tier1_only (bool): skip DISCNUMBER set/strip, per-disc renumbering,
-            and non-disc subfolder deletion (pass plan.blocked). Disc
-            folder renames still happen; see apply_disc_folder_renames.
-
-    Returns:
-        list: error message strings (empty on full success). Never raises
-            for a per-album problem.
-    """
-    errors = []
-
-    targets = {}          # full_path -> {'discnumber'?: str|None, 'tracknumber'?: str}
-    for path, padded in plan.pad_targets.items():
-        targets.setdefault(path, {})['tracknumber'] = padded
-    if not tier1_only:
-        for path, values in plan.tag_targets.items():
-            targets.setdefault(path, {}).update(values)
-
-    for path in sorted(targets):
-        errors.extend(_write_disc_track_tags(path, targets[path]))
-
-    for path in sorted(targets):
-        final = targets[path].get('tracknumber')
-        if final:
-            error = _rename_track_file_to(path, final)
-            if error:
-                errors.append(error)
-
-    errors.extend(apply_disc_folder_renames(album_path, plan))
-
-    if tier1_only:
-        return errors
-
-    errors.extend(apply_subfolder_deletions(album_path, plan))
-    return errors
-
-
 def apply_disc_folder_renames(album_path, plan):
     """
     Rename disc folders to canonical "Disc N" (two-phase, so a "Disc 01"
@@ -825,59 +777,73 @@ def apply_subfolder_deletions(album_path, plan):
     return errors
 
 
-def _write_disc_track_tags(path, values):
-    """Write the DISCNUMBER / TRACKNUMBER targets for one FLAC. One save."""
-    try:
-        audio = FLAC(path)
-    except Exception as e:
-        return [f"{path}: failed to open ({e})"]
-    if audio.tags is None:
-        audio.add_tags()
-
-    changed = False
-    if 'discnumber' in values:
-        target = values['discnumber']
-        current = get_tag(audio, 'DISCNUMBER')
-        if target is None:
-            keys = [k for k in audio.tags.keys() if k.lower() == 'discnumber']
-            if keys:
-                for key in keys:
-                    del audio.tags[key]
-                changed = True
-        elif current != target:
-            for key in [k for k in audio.tags.keys() if k.lower() == 'discnumber']:
-                del audio.tags[key]
-            audio['DISCNUMBER'] = target
-            changed = True
-
-    if values.get('tracknumber'):
-        target = values['tracknumber']
-        if get_tag(audio, 'TRACKNUMBER', 'tracknumber') != target:
-            for key in [k for k in audio.tags.keys() if k.lower() == 'tracknumber']:
-                del audio.tags[key]
-            audio['TRACKNUMBER'] = target
-            changed = True
-
-    if changed:
-        try:
-            audio.save()
-        except Exception as e:
-            return [f"{path}: failed to save ({e})"]
-    return []
-
-
-def _rename_track_file_to(path, padded_number):
+def stage_disc_number(audio, target):
     """
-    Rename "N - Title.flac" -> "<padded_number> - Title.flac". A file whose
-    name is not "<digits> - ..." is left alone; a target that already
-    exists is reported, not overwritten.
+    Force an open FLAC's DiscNumber tag to `target` in place, or strip it
+    when `target` is None. Does not save.
+
+    Args:
+        audio: An open mutagen FLAC.
+        target (str|None): Zero-padded disc number to write, or None to
+            remove the tag.
+
+    Returns:
+        bool: True if the tag was changed.
+    """
+    current = get_tag(audio, 'DiscNumber')
+    if target is None:
+        if current is None:
+            return False
+        for key in [k for k in audio.tags.keys() if k.lower() == 'discnumber']:
+            del audio.tags[key]
+        return True
+    if current == target:
+        return False
+    audio['DiscNumber'] = target
+    return True
+
+
+def stage_track_number(audio, target):
+    """
+    Force an open FLAC's TrackNumber tag to `target` in place. Does not save.
+
+    Args:
+        audio: An open mutagen FLAC.
+        target (str|None): Zero-padded track number to write, or None to
+            leave the tag untouched (track number missing or unparseable).
+
+    Returns:
+        bool: True if the tag was changed.
+    """
+    if target is None:
+        return False
+    current = get_tag(audio, 'TrackNumber', 'tracknumber')
+    if current == target:
+        return False
+    audio['TrackNumber'] = target
+    return True
+
+
+def rename_track_file(path, padded_number):
+    """
+    Rename a track file so its leading number matches the padded
+    TrackNumber tag ("07 - Title.flac" -> "007 - Title.flac"). Only the
+    digits before the first " - " are changed; a file whose name is not
+    "<digits> - ..." is left alone.
+
+    Args:
+        path (str): Current path to the track file.
+        padded_number (str): Zero-padded track number to use as the prefix.
+
+    Returns:
+        str or None: An error message, or None on success / nothing to do.
     """
     directory, name = os.path.split(path)
     match = _TRACK_FILE_RE.match(name)
     if not match:
         return None
     new_name = f"{padded_number}{match.group(2)}"
-    if new_name == name:
+    if filenames_match(name, new_name):
         return None
     dest = os.path.join(directory, new_name)
     if os.path.exists(dest):

@@ -14,5 +14,6 @@ dependencies:
   - python=3.12.0
   - pyyaml
   - sox=14.4.2
+  - titlecase
   - tqdm
   - xlsxwriter

@@ -39,17 +39,12 @@ def validate_inputs(args):
     For remove-flac: ensures that a valid directory path is given
     For convert: ensures that either a valid directory or file list is given
     For structure: ensures that a valid directory path is given
-    For standardize: ensures that either a valid directory or file list is given
+    For standardize: nothing checked here -- standardize.py's own run()
+        validates --mode-specific requirements (--dir/--file-list/
+        --output-file/--scope-file), the same for both library types
     For catalog: ensures that a valid directory path is given, and that the
         database output path is valid (the XLSX export path is derived from it)
     For read, write: only --library-type classical is supported
-    For standardize: --library-type popular with neither --dry-run nor
-        --file-list is a live one-pass rename plus leading/trailing
-        whitespace cleanup; --dir is still required for it, checked below
-        alongside classical's bare --dir live mode
-    For standardize: --scope-file (either library type, --dry-run or bare
-        --dir only, never with --file-list) must exist; it replaces the
-        walk over --dir with the album folders found under its listed paths
 
     Args:
         args (argparse.Namespace): Parsed command-line arguments.
@@ -99,43 +94,7 @@ def validate_inputs(args):
         if not args.dir or not os.path.isdir(args.dir):
             raise ValueError("Invalid or missing directory path containing music files.")
     elif args.command == 'standardize':
-        if not args.dir and not args.file_list:
-            raise ValueError("You must specify either --dir or --file-list.")
-        if args.dir and not os.path.isdir(args.dir):
-            raise ValueError("Invalid or missing directory path containing music files.")
-        if args.file_list and not os.path.isfile(args.file_list):
-            raise ValueError("Invalid or missing file list path.")
-        if args.dry_run and args.file_list:
-            raise ValueError("Do not combine --dry-run with --file-list.")
-        if args.dry_run and not args.output_file:
-            raise ValueError("--output-file is required when using --dry-run.")
-        if args.output_file:
-            output_dir = os.path.dirname(args.output_file) or '.'
-            if not os.path.isdir(output_dir):
-                raise ValueError("Invalid or missing directory for --output-file.")
-        # A live standardize pass (no --dry-run) also writes a manual-review
-        # report to --output-file: a bare --dir run in either library, and a
-        # classical retag --file-list run. A rename-plan --file-list run
-        # writes no report and needs nothing.
-        retag_file_list = (
-            args.file_list and not args.dry_run and library_type == 'classical'
-            and standardize.detect_file_list_kind(args.file_list) == 'retag'
-        )
-        if not args.dry_run and not args.file_list and not args.output_file:
-            raise ValueError("--output-file is required for a live run.")
-        if retag_file_list and not args.output_file:
-            raise ValueError("--output-file is required when applying a retag map.")
-        # Retag mapping CSVs require --dir; rename CSVs do not. Classical only --
-        # the popular report's --file-list uses its own report format, not
-        # the classical rename/retag CSV shapes detect_file_list_kind expects.
-        if retag_file_list and (not args.dir or not os.path.isdir(args.dir)):
-            raise ValueError("Retag --file-list requires a valid --dir.")
-        scope_file = getattr(args, 'scope_file', None)
-        if scope_file:
-            if args.file_list:
-                raise ValueError("Do not combine --scope-file with --file-list.")
-            if not os.path.isfile(scope_file):
-                raise ValueError("Invalid or missing --scope-file path.")
+        pass  # standardize.py's own run() validates --mode-specific requirements.
     elif args.command == 'catalog':
         if not args.dir or not os.path.isdir(args.dir):
             raise ValueError("Invalid or missing directory path containing music files.")
@@ -159,9 +118,8 @@ def build_log_parent_parser():
     parent = argparse.ArgumentParser(add_help=False)
     parent.add_argument('--library-type', choices=['classical', 'popular'], required=True,
                         help='Which library is being processed (no default). '
-                             'read and write support only classical; standardize '
-                             'supports popular via --dry-run/--file-list, plus a bare '
-                             '--dir live mode for naming-only album renames.')
+                             'read and write support only classical; standardize, '
+                             'cleanup, and catalog support both.')
     parent.add_argument('--log-level', choices=['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'],
                         default='INFO', help='Logging verbosity shown on screen (default: INFO)')
     parent.add_argument('--log-file', default=None,
@@ -171,10 +129,10 @@ def build_log_parent_parser():
 def main():
     """Command-line utility for music file tagging and collection maintenance.
 
-    Built for a classical library; cleanup and catalog also support a
-    separate popular-music library via --library-type, and standardize adds
-    popular-library genre/grouping checks and moves
-    (--library-type popular --dry-run / --file-list).
+    Built for a classical library; cleanup, catalog, and standardize also
+    support a separate popular-music library via --library-type. See
+    `standardize --mode {dry-run,live,apply}` for bringing folder/tag
+    structure into compliance in either library.
     """
 
     log_parent = build_log_parent_parser()
@@ -248,40 +206,48 @@ def main():
 
     standardize_parser = subparsers.add_parser(
         'standardize',
-        help='Normalize disc/album folders and retag from mapping CSVs',
+        help='Bring folder/tag structure into compliance and flag anything left for manual review',
         parents=[log_parent],
+    )
+    standardize_parser.add_argument(
+        '--mode', required=True, choices=['dry-run', 'live', 'apply'],
+        help=(
+            'dry-run: write a report of what would change, without touching anything '
+            '(needs --dir and --output-file). live: apply every automatic fix, then '
+            'write a report of what still needs a human (needs --dir and --output-file). '
+            'apply: apply the planned rows from a --file-list -- either a previous '
+            'report, or one of its bulk-retag companion CSVs (needs --file-list; a '
+            'bulk-retag CSV also needs --dir, and, for popular, --output-file).'
+        ),
     )
     standardize_parser.add_argument('--dir', '-d',
                                     help='Directory containing music files')
     standardize_parser.add_argument(
         '--file-list',
         help=(
-            'CSV to apply. Classical: a rename plan (path, original_name, new_name) or '
-            'retag map (original_*/new_*); retag requires --dir. Popular: the '
-            '--dry-run report, with planned rows edited in; requires --dir.'
+            'CSV to apply (--mode apply): either a previous report with planned rows '
+            'filled in, or one of its bulk-retag companion CSVs (original_*/new_* '
+            'columns) -- auto-detected. A bulk-retag CSV also requires --dir.'
         ),
     )
-    standardize_parser.add_argument('--dry-run', action='store_true',
-                                    help='Write planned/flagged renames (or, for popular, the '
-                                         'combined genre/grouping report) without making changes')
     standardize_parser.add_argument(
         '--output-file',
         help=(
-            'CSV report path. Required with --dry-run and for a live run. '
-            'With --dry-run: the full plan. On a live run (bare --dir, or '
-            '--file-list with a retag map): the leftover items that still '
-            'need manual review, same format -- edit it and feed it back '
-            'through --file-list.'
+            'CSV report path. Required for --mode dry-run and --mode live, and for '
+            '--mode apply when applying a bulk-retag CSV (popular only). With dry-run: '
+            'the full plan. With live, or a retag apply: the leftover items that still '
+            'need manual review, same format -- edit it and feed it back through '
+            '--file-list.'
         ),
     )
     standardize_parser.add_argument(
         '--scope-file',
         help=(
-            'Either library type, with --dry-run or bare --dir (live mode): a CSV (typically a '
-            'previous report from this same command) whose rows replace the walk over --dir, '
-            'so only the album folders those rows point at are checked/cleaned. Speeds up a '
-            'large library where only a small, shrinking set of albums still need attention; '
-            'run an occasional --dry-run without it to catch anything elsewhere.'
+            'With --mode dry-run or --mode live: a CSV (typically a previous report '
+            'from this same command) whose rows replace the walk over --dir, so only '
+            'the album folders those rows point at are checked/cleaned. Speeds up a '
+            'large library where only a small, shrinking set of albums still need '
+            'attention; run an occasional dry-run without it to catch anything elsewhere.'
         ),
     )
     standardize_parser.add_argument(

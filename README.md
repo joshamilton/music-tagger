@@ -277,34 +277,38 @@ Arguments:
 ### Standardize
 Brings folder and tag structure into compliance with my personal standards, and flags items which require manual review and correction.
 
-Has three modes:
-- Live: `--dir --output-file report.csv`. Applies as many fixes as possible, then writes a report of the items it could not fix (a subset of what `--dry-run` writes), for review.
-- Report: `--dir --dry-run --output-file report.csv`. Writes one row per planned or flagged item and changes nothing.
-- Apply: `--file-list report.csv`. Applies the rows you reviewed and marked `planned`.
+Has three modes, selected with `--mode`:
+- `dry-run`: writes one row per album that needs fixing, and changes nothing.
+- `live`: applies automatic fixes, then writes a report of what is left for manual review (a subset of what `dry-run` writes).
+- `apply`: applies the rows from a `--file-list` you reviewed and marked `planned`.
 
 ```bash
-# Live
+# dry-run
 python src/tagger.py standardize \
     --library-type {classical, popular} \
+    --mode dry-run \
     --dir path/to/library \
     --output-file report.csv
 
-# Report
+# live
 python src/tagger.py standardize \
     --library-type {classical, popular} \
+    --mode live \
     --dir path/to/library \
-    --dry-run \
     --output-file report.csv
 
-# Apply
+# apply
 python src/tagger.py standardize \
     --library-type {classical, popular} \
+    --mode apply \
     --file-list report.csv
 ```
 
-This will automatically update the library to comply with the following standards, and flag items which require manual review and correction:
+`live` mode will automatically update the library to comply with the following standards, and flag items which require manual review and correction:
 
-#### Both Libraries
+#### Standards
+
+##### Both Libraries
 
 - An album folder must contain no subfolders OR two more more `Disc` subfolders
 - Every subfolder of an album folder is a disc folder named exactly `Disc NN`
@@ -330,9 +334,10 @@ This will automatically update the library to comply with the following standard
     - Multi-disc album: `<Album> - Disc N.cue` and `<Album> - Disc N.log`, in each `Disc N` folder
     - At most one `.cue` and one `.log` per folder
     - The `Album` tag must have the same value across the album's tracks
+- No tag may have leading or trailing whitespace
 
 
-#### Classical
+##### Classical
 
 - Each album folder is named `[YYYY] Album (performance information)`
     - `YYYY` is the earliest `Year Recorded` tag
@@ -350,26 +355,7 @@ This will automatically update the library to comply with the following standard
     - `Soloists` must be stored as `Last, First`, sorted alphabetically by last name, with exact duplicates removed
     - The standards in `Both Libraries` also apply
 
-**Report columns**
-- `path`
-- `original_name` / `new_name`
-- `type`: `disc`, `album` , `file`
-- `status`: `planned`, `flagged`, `skipped` 
-- `flag_reason`
-
-To run `apply` mode:
-1. Review every row whose `status` is empty, `planned`, or `flagged`
-2. Edit `new_name` where needed; set `status` to `planned` for the ones to apply. Anything not `planned` is skipped.
-
-**Bulk retagging**
-A `--dry-run` or a live run also writes, next to `--output-file`:
-- `{stem}_albums.csv`
-- `{stem}_orchestras.csv`
-- `{stem}_conductors.csv`
-- `{stem}_soloists.csv` 
-Each holds the distinct values of that tag. Review and update, and apply the updates with `--file-list`. Any album with at least one changed file is then re-standardized to match its new tags.
-
-#### Popular
+##### Popular
 
 - The folder layout is `Super-Genre/Genre/Artist/[Grouping]/[YYYY] Album`
 - Every top-level folder must be one of the ten Super-Genres (defined in `config/library-schema.yml`)
@@ -388,25 +374,18 @@ Each holds the distinct values of that tag. Review and update, and apply the upd
 - `DATE` must be a plain four-digit year
 - `ALBUM` and `DATE` must agree across an album's tracks
 - The `[YYYY] ALBUM` name must be unique for a given artist (keyed on `ALBUMARTIST`, or `ARTIST` where there is none)
-- `ARTIST`, `ALBUMARTIST`, and `ALBUM` tags, and Artist and album folder names, must have no leading or trailing whitespace
-- The standards in `Both Libraries` also 
-
-**Report columns**
-- `type`: `album`, `genre-folder`, `grouping-folder`, `artist-folder`, `album-collision`
-- `path`
-- `status` (`planned` / `flagged`)
-- `flag_reason`
-- current state: `super_genre`, `genre_folder`, `genre_tag`, `album_tag`, `date_tag`, `discnumber_observed`, `tracknumber_observed`, `artist`, `album_artist`, `grouping`
-- targets: `new_super_genre`, `new_genre_folder`, `new_grouping`, `new_artist`, `new_albumartist`, `new_album`, `new_path`
-
-To run `apply` mode:
-1. Review every row whose `status` is `flagged`
-2. Pick a value (`new_grouping`, or `new_artist` vs `new_albumartist` for the artist case) and set `status` to `planned`. Anything not `planned` is skipped.
-
-On a large library, most of a run is re-confirming albums that need nothing. `--scope-file` takes a previous report and checks only the album folders its rows point at -- see "Speed on a large library" below.
+- Multi-valued `ARTIST` and `ALBUMARTIST` are semicolon-delimited lists, each name sorted alphabetically
+- `GENRE`, `ARTIST`, `ALBUMARTIST`, `ALBUM`, and `TITLE` are TitleCased
+- The standards in `Both Libraries` also apply
 
 #### How fixes are applied
-The following violations are fixed automatically:
+
+`live` mode applies every fix in the list below automatically, then writes a report to `--output-file` of whatever is left needing human review. See "Reviewing reports" for what that file contains, then "Apply mode" for how to apply the fixes. If you would rather see everything before anything changes, run `dry-run` first: it runs the exact same checks as `live` but touches nothing, so its report includes rows a `live` run would have already fixed on its own.
+
+The following violations are fixed automatically by `--mode live`, for both library types:
+- Soloists tag normalization (classical: reordered to "Last, First", sorted, duplicates removed) or `ARTIST`/`ALBUMARTIST` sorting (popular: semicolon list, each name sorted alphabetically -- no reordering to "Last, First")
+- `GENRE`, `ARTIST`, `ALBUMARTIST`, `ALBUM`, `TITLE` TitleCased (popular only; `GENRE` only when doing so is what makes it valid -- an already-valid value like `R&B` is never touched)
+- Leading/trailing whitespace trimmed from every tag expected to hold a string, and from the album folder name (Artist folder name too, for popular)
 - Disc-folder renames
 - `DISCNUMBER` set to match its folder
 - Single-disc `DISCNUMBER`s removed
@@ -415,13 +394,9 @@ The following violations are fixed automatically:
 - `TRACKNUMBER` zero-padding with the matching file rename
 - Empty non-disc subfolder deleted
 - CUE/LOG renames
-- leading/trailing whitespace trimmed
 - Folder renamed to its derived name based on tags
-- `TRACKNUMBER` zero-padding is applied
-Everything else is flagged for manual correction as a `blocked album`. See next section. A live run writes every still-flagged item to `--output-file` in the same format as `--dry-run`, so the file can be edited and fed back through `--file-list`.
 
-**Blocked albums**
-An album is blocked by any of:
+Everything else is flagged for manual correction as a `blocked album`. An album is blocked by any of:
 - a gap or a duplicate in a disc's track numbers
 - a disc folder with no `TRACKNUMBER` on any track
 - a non-numeric `DISCNUMBER` or `TRACKNUMBER` (`A5`, `Two`); an `N/total` form like `5/12` is auto-fixed, not a block
@@ -431,24 +406,96 @@ An album is blocked by any of:
 - a combined-disc folder name (`Disc 1 - 2`, `Disc 1 & 2`)
 - a non-disc subfolder that holds a `.flac`/`.cue`/`.log`/`.pdf`
 
+#### Reviewing reports
+
+`dry-run` and `live` write the same report to `--output-file`: one row per album that needs fixing. `dry-run` writes every such row, since nothing has been applied yet. A `live` run has already applied what it safely could, so its report only holds what is left (a subset of what `dry-run` would have written).
+
+##### Both Libraries
+
+Shared columns (both library types):
+- `path` -- the album folder the row is about
+- `type` -- cause of the problem: `album`, `genre-folder`, `grouping-folder`, `artist-folder`, `album-collision`
+- `status` -- `planned` (can be fixed automatically) or `flagged` (requires review)
+- `flag_reason` -- why the row needs a decision (blank for a `planned` row)
+- `new_path` -- the album's folder path after the fix, when the fix is a move or rename
+
+##### Classical
+
+Columns beyond the shared ones:
+- Observed: `year`, `album`, `orchestra`, `conductor`, `soloist`
+- New/updated: `new_year`, `new_album`, `new_orchestra`, `new_conductor`, `new_soloist`, `new_performance_info`
+
+The `new_*` columns are the values tag was resolved to. `new_path` is applied as a folder rename. To correct a tag itself across the library, use bulk retagging below.
+
+**Bulk retagging**
+A `dry-run` or `live` run also writes, next to `--output-file`:
+- `{stem}_albums.csv`
+- `{stem}_orchestras.csv`
+- `{stem}_conductors.csv`
+- `{stem}_soloists.csv`
+- `{stem}_composers.csv`
+- `{stem}_arrangers.csv`
+- `{stem}_genres.csv`
+
+Each holds the distinct values of that tag, with a blank `new_*` column to fill in.
+
+##### Popular
+
+Columns beyond the shared ones:
+- Observed: `super_genre`, `genre_folder`, `genre_tag`, `artist`, `album_artist`, `grouping`, `date`, `album`, `discnumber`, `tracknumber`
+- New/updated: `new_super_genre`, `new_genre_folder`, `new_genre_tag`, `new_artist`, `new_album_artist`, `new_grouping`, `new_date`, `new_album`, `new_discnumber`, `new_tracknumber`
+
+The `new_*` columns are the new tag values to be applied. `new_path` is applied as a folder rename. To correct a tag itself across the library, use bulk retagging below.
+
+A `genre-folder` or `grouping-folder` problem is written once per album, so every row you review is still one album.
+
+An `artist-folder` row is an album whose own `ARTIST`/`ALBUMARTIST` disagrees with its folder. An `album-collision` row is two albums resolving to the same name. Apply these fixes the same way any as other album row: fill in `new_path`, or `new_artist`/`new_album_artist` for an identity fix.
+
+**Bulk retagging**
+A `dry-run` or `live` run also writes, next to `--output-file`:
+- `{stem}_genres.csv`
+- `{stem}_artists.csv` (pools every distinct value of `ARTIST` and `ALBUMARTIST`)
+- `{stem}_albums.csv`
+- `{stem}_titles.csv`
+
+Each holds the distinct values of that tag, with a blank `new_*` column to fill in.
+
+#### Apply mode
+
+`--mode apply --file-list <path>` accepts either kind of file "Reviewing reports" describes. Which one is auto-detected from its columns:
+- A **report** (from `dry-run` or `live`): applies every row marked `planned`, then skips the rest.
+- A **bulk-retag CSV** (with its `new_*` column filled in): rewrites the matching tag on every FLAC file under `--dir` in place, then re-runs `live`'s automatic fixes on any album it touched, since a changed tag can change that album's derived folder name.
+
+To apply a report:
+1. Review every row whose `status` is `flagged`.
+2. Fill in whichever applies:
+    - `new_path` directly
+    - `new_artist`/`new_album_artist` for an identity fix
+    - `new_grouping` for a `grouping-folder` row
+3. Set `status` to `planned`. Anything not `planned` is skipped.
+
+To apply a bulk-retag CSV, just fill in `new_*` next to the values you want changed and feed the file back in.
+
+On a large library, most of a run is re-confirming albums that need nothing. `--scope-file` takes a previous report and checks only the album folders its rows point at -- see "Speed on a large library" below.
+
 #### Speed on a large library
 
 - `--jobs N` (default 6) analyzes albums in parallel
 - `--album-list-out path.txt` writes the discovered album folder paths, one per line
 - `--album-list path.txt` on a later run reads that file and skips the discovery walk of `--dir`
-- `--scope-file path.csv` takes a previous report from this same command (`--dry-run` or a live run's leftover-review CSV) and replaces the walk over `--dir` with just the album folders its rows point at. In classical's report, that means resolving each row's `path`/`original_name`/`type` back to the album folder it belongs to; in popular's report, each row's `path` is already a usable scan root. Run an occasional plain walk (no `--scope-file`) to catch anything elsewhere in the library
+- `--scope-file path.csv` takes a previous report from this same command (`dry-run` or a `live` run's leftover-review CSV) and replaces the walk over `--dir` with just the album folders its rows point at -- `path` is always an album folder, in either library type's report, so this works the same way for both. Run an occasional plain walk (no `--scope-file`) to catch anything elsewhere in the library
 
 #### Arguments
 
-- `--library-type`: `classical` or `popular` (required). Selects the schema and the rules above
-- `--dir`: Library folder to scan. Required for a live run and for `--dry-run`
-- `--dry-run`: Write the full report and change nothing. Requires `--output-file`
-- `--output-file`: Report CSV path. Required with `--dry-run` and for a live run. With `--dry-run` it is the full plan. On a live run it is the leftover items that still need manual review
-- `--file-list`: Apply a reviewed report CSV (both libraries), or a reviewed tag CSV (classical only for now). A rename-plan apply writes no report; a classical tag CSV apply writes one, like a live run, so it also needs `--output-file`
-- `--scope-file`: Either library type, with `--dry-run` or a bare `--dir` live run: a CSV (typically a previous report from this same command) whose rows replace the walk over `--dir`. Not with `--file-list`
-- `--jobs`: Parallel threads (default 6). `--jobs 1` runs serially
-- `--album-list-out`: Write the discovered album folder paths, one per line, to this file
-- `--album-list`: Read album folder paths from this file and skip the discovery walk
+- `--library-type` -- `classical` or `popular` (required). Selects the schema and the rules above.
+- `--mode` -- `dry-run`, `live`, or `apply` (required). See the mode descriptions above.
+- `--dir` -- Library folder to scan. Required for `--mode dry-run` and `--mode live`, and for a bulk-retag `--mode apply`.
+- `--output-file` -- Report CSV path. Required for `--mode dry-run` and `--mode live`, and for a bulk-retag `--mode apply` (popular). With `dry-run` it is the full plan; with `live`, or a bulk-retag apply, it is the leftover items that still need manual review.
+- `--file-list` -- Required for `--mode apply`: either a previous report with `planned` rows filled in, or one of its bulk-retag companion CSVs (`original_*`/`new_*` columns) -- auto-detected.
+- `--scope-file` -- With `--mode dry-run` or `--mode live`: a CSV (typically a previous report from this same command) whose rows replace the walk over `--dir`. Not with `--mode apply`.
+- `--jobs` -- Parallel threads (default 6). `--jobs 1` runs serially.
+- `--album-list-out` -- Write the discovered album folder paths, one per line, to this file.
+- `--album-list` -- Read album folder paths from this file and skip the discovery walk.
 
 ### Catalog
 

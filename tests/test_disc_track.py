@@ -10,9 +10,15 @@
 
 from src.disc_track import (
     DiscTrackInput,
+    DiscTrackPlan,
     DiscTrackTrack,
     analyze_disc_track,
+    apply_disc_folder_renames,
+    apply_subfolder_deletions,
     disc_pad_width,
+    rename_track_file,
+    stage_disc_number,
+    stage_track_number,
     strict_disc_name,
 )
 
@@ -407,35 +413,8 @@ def test_continuous_cross_disc_numbering_is_renumbered_not_blocked():
     assert result.plan.tag_targets[disc2[2].full_path]['tracknumber'] == "3"
 
 ################################################################################
-### apply_disc_track_plan
+### apply_disc_folder_renames / apply_subfolder_deletions
 ################################################################################
-
-import os
-
-import pytest
-
-from src.disc_track import DiscTrackPlan, apply_disc_track_plan
-
-
-class _FakeAudio:
-    """Minimal mutagen FLAC stand-in: dict .tags, list-wrapping setitem."""
-
-    def __init__(self, tags):
-        self.tags = dict(tags)
-        self.saved = 0
-
-    def __setitem__(self, key, value):
-        self.tags[key] = value if isinstance(value, list) else [value]
-
-    def __delitem__(self, key):
-        del self.tags[key]
-
-    def add_tags(self):
-        self.tags = {}
-
-    def save(self):
-        self.saved += 1
-
 
 def _album_tree(tmp_path, layout):
     """
@@ -451,92 +430,44 @@ def _album_tree(tmp_path, layout):
     return album
 
 
-def test_apply_pads_track_numbers_and_renames_files(tmp_path, mocker):
-    album = _album_tree(tmp_path, {"": ["1 - A.flac", "2 - B.flac", "10 - C.flac"]})
-    audios = {
-        str(album / "1 - A.flac"): _FakeAudio({'TRACKNUMBER': ['1']}),
-        str(album / "2 - B.flac"): _FakeAudio({'TRACKNUMBER': ['2']}),
-        str(album / "10 - C.flac"): _FakeAudio({'TRACKNUMBER': ['10']}),
-    }
-    mocker.patch('src.disc_track.FLAC', side_effect=lambda p: audios[p])
-
-    plan = DiscTrackPlan(pad_targets={
-        str(album / "1 - A.flac"): "01",
-        str(album / "2 - B.flac"): "02",
-    })
-    errors = apply_disc_track_plan(str(album), plan)
-
-    assert errors == []
-    assert (album / "01 - A.flac").is_file()
-    assert (album / "02 - B.flac").is_file()
-    assert (album / "10 - C.flac").is_file()
-    assert audios[str(album / "1 - A.flac")].tags['TRACKNUMBER'] == ['01']
-
-
-def test_apply_tier1_only_skips_discnumber_and_subfolder_deletion(tmp_path, mocker):
-    # tier1_only (a blocked album) still skips the DISCNUMBER tag work and
-    # the non-disc subfolder deletion -- those depend on trusting the
-    # album's disc structure, which is exactly what's in question.
-    album = _album_tree(tmp_path, {"Disc 01": ["1 - A.flac"], "Artwork": ["cover.jpg"]})
-    audios = {str(album / "Disc 01" / "1 - A.flac"): _FakeAudio({'TRACKNUMBER': ['1'], 'DISCNUMBER': ['1']})}
-    mocker.patch('src.disc_track.FLAC', side_effect=lambda p: audios[p])
-
-    plan = DiscTrackPlan(
-        pad_targets={str(album / "Disc 01" / "1 - A.flac"): "01"},
-        tag_targets={str(album / "Disc 01" / "1 - A.flac"): {'discnumber': '1'}},
-        disc_folder_renames=[("Disc 01", "Disc 1")],
-        subfolder_deletions=["Artwork"],
-        blocked=True,
-    )
-    errors = apply_disc_track_plan(str(album), plan, tier1_only=True)
-
-    assert errors == []
-    assert (album / "Disc 1" / "01 - A.flac").is_file()   # padding applied
-    assert (album / "Artwork").is_dir()                    # NOT deleted
-    assert audios[str(album / "Disc 01" / "1 - A.flac")].tags['DISCNUMBER'] == ['1']  # unchanged
-
-
-def test_apply_tier1_only_still_renames_disc_folder(tmp_path, mocker):
+def test_apply_disc_folder_renames_still_renames_a_blocked_albums_subtitle_folder(tmp_path):
     # A disc-folder rename never depends on resolving whatever else is
     # blocking the album -- plan.disc_folder_renames only ever holds an
     # unambiguous target (padding fixed, or a subtitle/date-range removed),
     # never the "combined disc" case, so it's safe on a blocked album too.
     album = _album_tree(tmp_path, {"Disc 01 - 1924-1927": ["1 - A.flac"]})
-    mocker.patch('src.disc_track.FLAC', side_effect=lambda p: _FakeAudio({}))
 
     plan = DiscTrackPlan(
         disc_folder_renames=[("Disc 01 - 1924-1927", "Disc 1")],
         removed_disc_text=[("Disc 01 - 1924-1927", "- 1924-1927")],
         blocked=True,
     )
-    errors = apply_disc_track_plan(str(album), plan, tier1_only=True)
+    errors = apply_disc_folder_renames(str(album), plan)
 
     assert errors == []
     assert (album / "Disc 1").is_dir()
     assert not (album / "Disc 01 - 1924-1927").exists()
 
 
-def test_apply_tier1_only_leaves_a_genuinely_ambiguous_disc_folder_alone(tmp_path, mocker):
+def test_apply_disc_folder_renames_leaves_a_genuinely_ambiguous_folder_alone(tmp_path):
     # A folder in manual_subfolders (a real "combined disc" ambiguity, or
     # any other folder a human has to resolve) is never in
     # disc_folder_renames, so it's untouched whether or not the album is
     # blocked.
     album = _album_tree(tmp_path, {"Disc 1 - 2": ["1 - A.flac"]})
-    mocker.patch('src.disc_track.FLAC', side_effect=lambda p: _FakeAudio({}))
 
     plan = DiscTrackPlan(manual_subfolders=["Disc 1 - 2"], blocked=True)
-    errors = apply_disc_track_plan(str(album), plan, tier1_only=True)
+    errors = apply_disc_folder_renames(str(album), plan)
 
     assert errors == []
     assert (album / "Disc 1 - 2").is_dir()
 
 
-def test_apply_renames_disc_folders_two_phase_swap(tmp_path, mocker):
+def test_apply_disc_folder_renames_two_phase_swap(tmp_path):
     album = _album_tree(tmp_path, {"Disc 01": ["1 - A.flac"], "Disc 02": ["1 - B.flac"]})
-    mocker.patch('src.disc_track.FLAC', side_effect=lambda p: _FakeAudio({}))
 
     plan = DiscTrackPlan(disc_folder_renames=[("Disc 01", "Disc 1"), ("Disc 02", "Disc 2")])
-    errors = apply_disc_track_plan(str(album), plan)
+    errors = apply_disc_folder_renames(str(album), plan)
 
     assert errors == []
     assert (album / "Disc 1").is_dir()
@@ -544,51 +475,127 @@ def test_apply_renames_disc_folders_two_phase_swap(tmp_path, mocker):
     assert not (album / "Disc 01").exists()
 
 
-def test_apply_renames_disc_folder_case_only_change(tmp_path, mocker):
+def test_apply_disc_folder_renames_case_only_change(tmp_path):
     # On a case-insensitive share the target name resolves back to the
     # source folder itself, so os.path.exists(dest) is true. That used to
     # be misreported as "disc rename target already exists"; a case-only
     # fix must go through instead.
     album = _album_tree(tmp_path, {"DIsc 1": ["1 - A.flac"]})
-    mocker.patch('src.disc_track.FLAC', side_effect=lambda p: _FakeAudio({}))
 
     plan = DiscTrackPlan(disc_folder_renames=[("DIsc 1", "Disc 1")])
-    errors = apply_disc_track_plan(str(album), plan)
+    errors = apply_disc_folder_renames(str(album), plan)
 
     assert errors == []
     assert [p.name for p in album.iterdir()] == ["Disc 1"]
 
 
-def test_apply_strips_disc_subtitle_folder(tmp_path, mocker):
+def test_apply_disc_folder_renames_strips_disc_subtitle(tmp_path):
     album = _album_tree(tmp_path, {"Disc 1 - Studio": ["1 - A.flac"], "Disc 2": ["1 - B.flac"]})
-    mocker.patch('src.disc_track.FLAC', side_effect=lambda p: _FakeAudio({}))
 
     plan = DiscTrackPlan(disc_folder_renames=[("Disc 1 - Studio", "Disc 1")])
-    errors = apply_disc_track_plan(str(album), plan)
+    errors = apply_disc_folder_renames(str(album), plan)
 
     assert errors == []
     assert (album / "Disc 1").is_dir()
     assert not (album / "Disc 1 - Studio").exists()
 
 
-def test_apply_deletes_non_disc_subfolder(tmp_path, mocker):
+def test_apply_subfolder_deletions_deletes_non_disc_subfolder(tmp_path):
     album = _album_tree(tmp_path, {"": ["1 - A.flac"], "Artwork": ["front.jpg", "back.jpg"]})
-    mocker.patch('src.disc_track.FLAC', side_effect=lambda p: _FakeAudio({}))
 
     plan = DiscTrackPlan(subfolder_deletions=["Artwork"])
-    errors = apply_disc_track_plan(str(album), plan)
+    errors = apply_subfolder_deletions(str(album), plan)
 
     assert errors == []
     assert not (album / "Artwork").exists()
     assert (album / "1 - A.flac").is_file()
 
+################################################################################
+### stage_disc_number / stage_track_number / rename_track_file
+################################################################################
 
-def test_apply_reports_track_file_rename_collision(tmp_path, mocker):
-    album = _album_tree(tmp_path, {"": ["1 - A.flac", "01 - A.flac"]})
-    audios = {str(album / "1 - A.flac"): _FakeAudio({'TRACKNUMBER': ['1']})}
-    mocker.patch('src.disc_track.FLAC', side_effect=lambda p: audios[p])
+class _FakeAudio:
+    """Minimal mutagen FLAC stand-in: dict .tags, list-wrapping setitem."""
 
-    plan = DiscTrackPlan(pad_targets={str(album / "1 - A.flac"): "01"})
-    errors = apply_disc_track_plan(str(album), plan)
+    def __init__(self, tags):
+        self.tags = dict(tags)
 
-    assert any("already exists" in e for e in errors)
+    def __setitem__(self, key, value):
+        self.tags[key] = value if isinstance(value, list) else [value]
+
+
+def test_stage_disc_number_pads():
+    audio = _FakeAudio({'DiscNumber': ['3']})
+    assert stage_disc_number(audio, '03') is True
+    assert audio.tags['DiscNumber'] == ['03']
+
+
+def test_stage_disc_number_drops_slash_total():
+    audio = _FakeAudio({'DiscNumber': ['1/2']})
+    assert stage_disc_number(audio, '1') is True
+    assert audio.tags['DiscNumber'] == ['1']
+
+
+def test_stage_disc_number_strips_when_target_none():
+    audio = _FakeAudio({'Album': ['X'], 'DiscNumber': ['1']})
+    assert stage_disc_number(audio, None) is True
+    assert 'DiscNumber' not in audio.tags
+
+
+def test_stage_disc_number_noop_when_already_correct():
+    audio = _FakeAudio({'DiscNumber': ['03']})
+    assert stage_disc_number(audio, '03') is False
+    assert audio.tags['DiscNumber'] == ['03']
+
+
+def test_stage_disc_number_noop_strip_when_absent():
+    audio = _FakeAudio({'Album': ['X']})
+    assert stage_disc_number(audio, None) is False
+
+
+def test_stage_track_number_pads():
+    audio = _FakeAudio({'TrackNumber': ['7']})
+    assert stage_track_number(audio, '07') is True
+    assert audio.tags['TrackNumber'] == ['07']
+
+
+def test_stage_track_number_noop_when_already_correct():
+    audio = _FakeAudio({'TrackNumber': ['07']})
+    assert stage_track_number(audio, '07') is False
+
+
+def test_stage_track_number_noop_when_target_none():
+    audio = _FakeAudio({'TrackNumber': ['7']})
+    assert stage_track_number(audio, None) is False
+    assert audio.tags['TrackNumber'] == ['7']
+
+
+def test_rename_track_file_pads_prefix(tmp_path):
+    track = tmp_path / "7 - Song.flac"
+    track.write_text("dummy")
+    assert rename_track_file(str(track), '007') is None
+    assert (tmp_path / "007 - Song.flac").is_file()
+    assert not track.exists()
+
+
+def test_rename_track_file_noop_when_already_padded(tmp_path):
+    track = tmp_path / "007 - Song.flac"
+    track.write_text("dummy")
+    assert rename_track_file(str(track), '007') is None
+    assert track.is_file()
+
+
+def test_rename_track_file_left_alone_when_no_number_prefix(tmp_path):
+    track = tmp_path / "Song.flac"
+    track.write_text("dummy")
+    assert rename_track_file(str(track), '007') is None
+    assert track.is_file()
+
+
+def test_rename_track_file_reports_when_target_exists(tmp_path):
+    (tmp_path / "07 - Song.flac").write_text("dummy")
+    clash = tmp_path / "7 - Song.flac"
+    clash.write_text("dummy")
+    error = rename_track_file(str(clash), '07')
+    assert error is not None
+    assert "already exists" in error
