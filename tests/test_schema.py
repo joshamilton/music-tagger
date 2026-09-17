@@ -43,7 +43,7 @@ def test_classical_schema_fields():
     assert list(schema.unique_tabs) == ['Unique Works']
     assert schema.unique_tabs['Unique Works'].combine is False
     assert schema.unique_tabs['Unique Works'].fields[0] == 'Composer'
-    assert schema.multivalue_fields == frozenset()
+    assert schema.multivalue_fields == frozenset({'Composer'})
     assert schema.genres == {}
     assert schema.super_genres == frozenset()
     assert schema.allowed_genres == frozenset()

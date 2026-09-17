@@ -616,6 +616,24 @@ def test_stage_titlecase_genre_rescues_case_drift_but_leaves_valid_value_alone()
 def test_stage_titlecase_sorts_artist_alphabetically():
     audio = _FakeAudio({'ARTIST': ['the who; pixies']})
     assert _stage_titlecase(audio, SCHEMA) is True
+    assert audio.tags['ARTIST'] == ['Pixies; The Who']
+
+
+def test_stage_titlecase_writes_a_reordered_artist_tag_as_one_comment():
+    # Two native ARTIST comments, out of order -- fixing the order writes
+    # a single joined comment, not two re-ordered ones.
+    audio = _FakeAudio({'ARTIST': ['The Who', 'Pixies']})
+    assert _stage_titlecase(audio, SCHEMA) is True
+    assert audio.tags['ARTIST'] == ['Pixies; The Who']
+
+
+def test_stage_titlecase_leaves_an_already_sorted_multivalue_artist_tag_untouched():
+    # _stage_titlecase only writes when the joined value itself changes --
+    # collapsing an already-sorted raw multi-comment tag on its own is
+    # collapse_multivalue_tags' job (run first in _apply_album_tag_edits),
+    # not this function's.
+    audio = _FakeAudio({'ARTIST': ['Pixies', 'The Who']})
+    assert _stage_titlecase(audio, SCHEMA) is False
     assert audio.tags['ARTIST'] == ['Pixies', 'The Who']
 
 
@@ -648,6 +666,27 @@ def test_process_album_live_trims_and_titlecases_unconditionally(tmp_path, mocke
     assert audio.tags['GENRE'] == ['Bebop']
     assert audio.tags['ARTIST'] == ['Davis, Miles']
     assert audio.tags['ALBUM'] == ['A']
+
+
+def test_process_album_live_collapses_a_raw_multivalue_tag(tmp_path, mocker):
+    root = tmp_path / "lib"
+    album = root / "Jazz" / "Bebop" / "Davis, Miles" / "[1960] a"
+    album.mkdir(parents=True)
+    track = album / "01 - Track.flac"
+    track.write_text("dummy")
+    # DATE holds two raw native comments -- _stage_titlecase has no DATE
+    # logic of its own, so this isolates the new collapse_multivalue_tags
+    # step run first in _apply_album_tag_edits.
+    audio = _FakeAudio({
+        'GENRE': ['Bebop'], 'ARTIST': ['Davis, Miles'], 'ALBUM': ['A'],
+        'DATE': ['1960', '1960'], 'TRACKNUMBER': ['1'],
+    })
+    mocker.patch('src.standardize_popular.FLAC', return_value=audio)
+
+    bundle = process_album_live(str(album), str(root), SCHEMA)
+
+    assert bundle['errors'] == []
+    assert audio.tags['DATE'] == ['1960; 1960']
 
 
 def test_process_album_live_non_conforming_reflects_post_edit_state(tmp_path, mocker):

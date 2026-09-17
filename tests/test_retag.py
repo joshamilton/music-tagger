@@ -47,8 +47,8 @@ class _FakeAudio:
         self.saved += 1
 
 ################################################################################
-### Test fixtures: a scalar kind, a semicolon-splitting kind, and a
-### native-multivalue kind pooling two Vorbis tags
+### Test fixtures: a scalar kind, a semicolon-splitting kind, and a kind
+### pooling two Vorbis tags where only one of them is semicolon-split
 ################################################################################
 
 def _normalize_upper(value):
@@ -62,16 +62,16 @@ ALBUM_KIND = RetagKind(
 
 SOLOIST_KIND = RetagKind(
     key='soloist', original_col='original_soloist', new_col='new_soloist',
-    groups=(RetagGroup('soloists', ('Soloists',), 'Soloists'),),
-    split_semicolon=True, normalize=_normalize_upper,
+    groups=(RetagGroup('soloists', ('Soloists',), 'Soloists', split_semicolon=True),),
+    normalize=_normalize_upper,
 )
 
-# Pools ARTIST (multi-valued on disk) and ALBUMARTIST (single-valued) into
-# one distinct-value list, remapped back into whichever tag holds a match.
+# Pools ARTIST (a ';'-joined list on disk) and ALBUMARTIST (single-valued)
+# into one distinct-value list, remapped back into whichever tag holds a match.
 ARTIST_KIND = RetagKind(
     key='artist', original_col='original_artist', new_col='new_artist',
     groups=(
-        RetagGroup('artist', ('ARTIST',), 'ARTIST', native_multivalue=True),
+        RetagGroup('artist', ('ARTIST',), 'ARTIST', split_semicolon=True),
         RetagGroup('album_artist', ('ALBUMARTIST',), 'ALBUMARTIST'),
     ),
 )
@@ -99,7 +99,7 @@ def test_add_track_to_uniques_split_semicolon_kind():
     assert uniques['soloist'] == {'Stern, Isaac', 'Ax, Emmanual'}
 
 
-def test_add_track_to_uniques_native_multivalue_kind_pools_both_groups():
+def test_add_track_to_uniques_split_semicolon_kind_pools_both_groups():
     uniques = empty_unique_sets(KINDS)
     add_track_to_uniques(
         {'artist': 'Miles Davis; John Coltrane', 'album_artist': 'Miles Davis'},
@@ -221,20 +221,31 @@ def test_compute_retag_updates_split_semicolon_kind_remaps_and_normalizes():
     assert updates == {'Soloists': 'STERN, I.; AX, EMMANUAL'}
 
 
-def test_compute_retag_updates_native_multivalue_kind_remaps_pooled_tag():
-    audio = _FakeAudio({'ARTIST': ['Miles Davis', 'John Coltrane']})
+def test_compute_retag_updates_split_semicolon_kind_remaps_pooled_tag():
+    audio = _FakeAudio({'ARTIST': ['Miles Davis; John Coltrane']})
     updates = compute_retag_updates(
         audio, {'artist': {'Miles Davis': 'Davis, Miles'}}, KINDS,
     )
     assert updates == {'ARTIST': 'Davis, Miles; John Coltrane'}
 
 
-def test_compute_retag_updates_native_multivalue_kind_also_remaps_sibling_group():
+def test_compute_retag_updates_split_semicolon_kind_also_remaps_sibling_group():
     audio = _FakeAudio({'ARTIST': ['Miles Davis'], 'ALBUMARTIST': ['Miles Davis']})
     updates = compute_retag_updates(
         audio, {'artist': {'Miles Davis': 'Davis, Miles'}}, KINDS,
     )
     assert updates == {'ARTIST': 'Davis, Miles', 'ALBUMARTIST': 'Davis, Miles'}
+
+
+def test_compute_retag_updates_only_reads_first_raw_value_of_a_not_yet_collapsed_tag():
+    # A file with more than one raw ARTIST comment (never through a
+    # standardize live pass, which would have collapsed it to one) --
+    # only the first value is read and remapped; the rest goes unseen.
+    audio = _FakeAudio({'ARTIST': ['Miles Davis', 'John Coltrane']})
+    updates = compute_retag_updates(
+        audio, {'artist': {'Miles Davis': 'Davis, Miles'}}, KINDS,
+    )
+    assert updates == {'ARTIST': 'Davis, Miles'}
 
 
 def test_compute_retag_updates_no_mapping_for_kind_leaves_it_untouched():

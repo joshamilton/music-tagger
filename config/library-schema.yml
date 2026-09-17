@@ -64,7 +64,7 @@ classical:
     - track transition duration
     - tool name
   catalog_fields:
-    - Composer
+    - {name: Composer, keys: [Composer], multivalue: true}
     - Album
     - Year Recorded
     - Orchestra

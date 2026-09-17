@@ -303,6 +303,23 @@ def test_build_unique_works_dataframe_includes_arranger(tmp_path, mocker):
     assert len(df) == 2
     assert 'Liszt' in list(df['Arranger'])
 
+
+def test_build_unique_works_dataframe_explodes_multi_composer_track(tmp_path, mocker):
+    conn = seed_tracks_db(tmp_path, mocker, {
+        "01 - A.flac": {
+            **SAMPLE_TAGS,
+            'Composer': ['Strauss, Johann II; Strauss, Josef'],
+            'Movement': ['Pizzicato-Polka'],
+        },
+    })
+
+    df = build_unique_works_dataframe(conn)
+    conn.close()
+
+    assert len(df) == 2
+    assert list(df['Composer']) == ['Strauss, Johann II', 'Strauss, Josef']
+    assert list(df['Movement']) == ['Pizzicato-Polka', 'Pizzicato-Polka']
+
 ################################################################################
 ### write_duplicate_report
 ################################################################################

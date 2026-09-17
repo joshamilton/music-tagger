@@ -27,7 +27,6 @@ from utils import (
     TRACK_MILESTONE_INTERVAL,
     album_folder_for_file,
     find_flac_files,
-    get_all_tag_values,
     get_tag,
 )
 
@@ -43,25 +42,33 @@ class RetagGroup:
     One Vorbis tag group a RetagKind pools distinct values from and
     remaps on apply.
 
+    Every tag holds at most one raw Vorbis value; a multi-valued tag is
+    that one string holding a ';'-joined list (see tag_normalize.py). A
+    file that hasn't been through standardize yet may still have more
+    than one raw value under a key -- read_keys is only ever read via
+    get_tag, which takes the first one, so a not-yet-collapsed value is
+    only partially seen here. Run standardize --library-type <type> on a
+    directory before generating or applying its bulk-retag CSVs to avoid
+    that.
+
     Attributes:
         record_key (str): Key in a caller's already-collected per-track
             tag dict (e.g. 'soloists', 'artist') -- add_track_to_uniques
             reads from this dict rather than re-opening a FLAC.
         read_keys (tuple): Vorbis key aliases to re-read from an open
-            FLAC on apply (get_tag/get_all_tag_values semantics: first
-            non-empty wins across aliases).
+            FLAC on apply (get_tag semantics: first non-empty wins
+            across aliases).
         write_key (str): The canonical Vorbis key written back.
-        native_multivalue (bool): True when this tag can hold more than
-            one literal Vorbis value (e.g. ARTIST), read via
-            get_all_tag_values and written back as a list. False
-            (default): one string value, or -- when the owning
-            RetagKind.split_semicolon is True -- one string value that is
-            itself a ';'-joined list (e.g. Soloists).
+        split_semicolon (bool): True when this group's one string value
+            is itself a ';'-joined token list (e.g. Soloists, or
+            popular's Artist group within its Artist/AlbumArtist kind --
+            AlbumArtist is always a single filing name, so it stays
+            False even though it shares a kind with Artist).
     """
     record_key: str
     read_keys: tuple
     write_key: str
-    native_multivalue: bool = False
+    split_semicolon: bool = False
 
 
 @dataclass(frozen=True)
@@ -80,8 +87,6 @@ class RetagKind:
             that pools more than one Vorbis tag into one distinct-value
             list (e.g. popular's Artist, pooling ARTIST and ALBUMARTIST)
             has more than one.
-        split_semicolon (bool): True when a group's one string value is
-            itself a ';'-joined token list (classical's Soloist kind).
         normalize (callable | None): Optional post-remap normalization
             applied to the whole field before it is compared/written
             (classical's Soloist kind uses normalize_soloists_field).
@@ -90,7 +95,6 @@ class RetagKind:
     original_col: str
     new_col: str
     groups: tuple
-    split_semicolon: bool = False
     normalize: object = None
 
 ################################################################################
@@ -119,7 +123,7 @@ def add_track_to_uniques(track_record, uniques, kinds):
             value = track_record.get(group.record_key)
             if not value:
                 continue
-            if kind.split_semicolon or group.native_multivalue:
+            if group.split_semicolon:
                 for part in value.split(';'):
                     part = part.strip()
                     if part:
@@ -253,13 +257,10 @@ def compute_retag_updates(audio, mappings, kinds):
         if not kind_map:
             continue
         for group in kind.groups:
-            if group.native_multivalue:
-                current = get_all_tag_values(audio, *group.read_keys)
-            else:
-                current = get_tag(audio, *group.read_keys)
+            current = get_tag(audio, *group.read_keys)
             if not current:
                 continue
-            if kind.split_semicolon or group.native_multivalue:
+            if group.split_semicolon:
                 remapped = _remap_joined(current, kind_map)
                 if kind.normalize:
                     remapped = kind.normalize(remapped)

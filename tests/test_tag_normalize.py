@@ -11,7 +11,11 @@
 ################################################################################
 
 from src.tag_normalize import (
+    collapse_multivalue_tags,
+    flip_to_last_first,
+    normalize_name_list_field,
     split_and_alphabetize,
+    stage_normalized_field,
     titlecase_or_leave,
     titlecase_value,
     trim_tags,
@@ -35,6 +39,49 @@ class _FakeAudio:
 
     def save(self):
         self.saved += 1
+
+################################################################################
+### collapse_multivalue_tags
+################################################################################
+
+def test_collapse_multivalue_tags_joins_raw_multiple_values():
+    audio = _FakeAudio({'ARTIST': ['Miles Davis', 'John Coltrane']})
+    changed = collapse_multivalue_tags(audio, ['ARTIST'])
+    assert changed is True
+    assert audio.tags['ARTIST'] == ['Miles Davis; John Coltrane']
+
+
+def test_collapse_multivalue_tags_preserves_existing_order():
+    audio = _FakeAudio({'ARTIST': ['John Coltrane', 'Miles Davis']})
+    collapse_multivalue_tags(audio, ['ARTIST'])
+    assert audio.tags['ARTIST'] == ['John Coltrane; Miles Davis']
+
+
+def test_collapse_multivalue_tags_no_change_for_a_single_value():
+    audio = _FakeAudio({'ARTIST': ['Miles Davis']})
+    changed = collapse_multivalue_tags(audio, ['ARTIST'])
+    assert changed is False
+    assert audio.tags['ARTIST'] == ['Miles Davis']
+
+
+def test_collapse_multivalue_tags_matches_keys_case_insensitively():
+    audio = _FakeAudio({'artist': ['Miles Davis', 'John Coltrane']})
+    changed = collapse_multivalue_tags(audio, ['ARTIST'])
+    assert changed is True
+    assert audio.tags['artist'] == ['Miles Davis; John Coltrane']
+
+
+def test_collapse_multivalue_tags_ignores_keys_not_present():
+    audio = _FakeAudio({'ARTIST': ['Miles Davis', 'John Coltrane']})
+    changed = collapse_multivalue_tags(audio, ['ALBUM', 'GENRE'])
+    assert changed is False
+    assert audio.tags['ARTIST'] == ['Miles Davis', 'John Coltrane']
+
+
+def test_collapse_multivalue_tags_no_tags_at_all():
+    audio = _FakeAudio({})
+    audio.tags = None
+    assert collapse_multivalue_tags(audio, ['ARTIST']) is False
 
 ################################################################################
 ### trim_tags
@@ -152,3 +199,45 @@ def test_split_and_alphabetize_does_not_reorder_to_last_first():
     # No "Last, First" / band-name reformatting -- that's manual-review only.
     result = split_and_alphabetize('Dave Matthews Band; The Marshall Tucker Band')
     assert result == 'Dave Matthews Band; The Marshall Tucker Band'
+
+################################################################################
+### flip_to_last_first
+################################################################################
+
+def test_flip_to_last_first():
+    assert flip_to_last_first("Isaac Stern") == "Stern, Isaac"
+    assert flip_to_last_first("Stern, Isaac") == "Stern, Isaac"
+
+################################################################################
+### normalize_name_list_field
+################################################################################
+
+def test_normalize_name_list_field_flip_sort_join():
+    assert normalize_name_list_field("Isaac Stern; Ax, Emmanual") == "Ax, Emmanual; Stern, Isaac"
+
+
+def test_normalize_name_list_field_dedupes_after_flip():
+    assert normalize_name_list_field("Isaac Stern; Stern, Isaac") == "Stern, Isaac"
+
+
+def test_normalize_name_list_field_empty_input():
+    assert normalize_name_list_field('') == ''
+
+################################################################################
+### stage_normalized_field
+################################################################################
+
+def test_stage_normalized_field_reorders_soloists():
+    audio = _FakeAudio({'Soloists': ['Isaac Stern; Ax, Emmanual']})
+    assert stage_normalized_field(audio, 'Soloists', normalize_name_list_field) is True
+    assert audio.tags['Soloists'] == ['Ax, Emmanual; Stern, Isaac']
+
+
+def test_stage_normalized_field_noop_when_already_normalized():
+    audio = _FakeAudio({'Soloists': ['Ax, Emmanual; Stern, Isaac']})
+    assert stage_normalized_field(audio, 'Soloists', normalize_name_list_field) is False
+
+
+def test_stage_normalized_field_noop_when_tag_absent():
+    audio = _FakeAudio({'Album': ['Recital']})
+    assert stage_normalized_field(audio, 'Soloists', normalize_name_list_field) is False

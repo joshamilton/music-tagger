@@ -4,10 +4,11 @@
 ### Shared per-tag normalization for standardize: whitespace trimming,
 ### TitleCase, and semicolon-list formatting.
 ###
-### trim_tags() and split_and_alphabetize() are generic -- classical and
-### popular each call them with their own list of tag keys. Neither
-### function saves an open FLAC handle; the caller saves once after
-### staging every change it wants to make to that file.
+### Every function here is generic -- classical and popular each call them
+### with their own list of tag keys or their own normalize function.
+### None of collapse_multivalue_tags(), trim_tags(), or
+### stage_normalized_field() saves an open FLAC handle; the caller saves
+### once after staging every change it wants to make to that file.
 ################################################################################
 
 ################################################################################
@@ -16,11 +17,49 @@
 
 from titlecase import titlecase
 
-from utils import has_untrimmed_whitespace, strip_whitespace_defect
+from utils import get_tag, has_untrimmed_whitespace, strip_whitespace_defect
 
 ################################################################################
 ### Define functions
 ################################################################################
+
+def collapse_multivalue_tags(audio, keys):
+    """
+    Stage a collapse-to-one-comment fix on an open FLAC handle for the
+    given tag keys: a key currently holding more than one raw Vorbis
+    comment is rewritten as a single comment, its values joined with
+    '; ', in existing order. Does not call audio.save() -- same staging
+    contract as trim_tags.
+
+    Every tag in this codebase is meant to hold at most one raw Vorbis
+    value; a multi-valued tag is that one string holding a ';'-joined
+    list (see normalize_name_list_field, split_and_alphabetize). A file
+    that hasn't been through this fix yet -- imported from another tool,
+    or tagged before this convention -- may still have more than one raw
+    value under a key; this is what brings it into line.
+
+    Args:
+        audio (FLAC): An already-open mutagen FLAC handle.
+        keys (iterable): Tag keys to check and collapse.
+
+    Returns:
+        bool: True if any tag was collapsed.
+    """
+    changed = False
+    if audio.tags is None:
+        return changed
+    lower_map = {key.lower(): key for key in audio.tags.keys()}
+    for key in keys:
+        actual = lower_map.get(key.lower())
+        if actual is None:
+            continue
+        values = list(audio.tags[actual])
+        if len(values) <= 1:
+            continue
+        audio[actual] = '; '.join(values)
+        changed = True
+    return changed
+
 
 def trim_tags(audio, keys):
     """
@@ -121,3 +160,83 @@ def split_and_alphabetize(value, *, titlecase_each=True):
         tokens = [titlecase_value(token) for token in tokens]
     tokens.sort(key=str.casefold)
     return '; '.join(tokens)
+
+
+def flip_to_last_first(name):
+    """Convert 'First Last' to 'Last, First'; leave names already containing a comma as-is."""
+    name = name.strip()
+    if ',' in name:
+        return name
+    parts = name.split()
+    if len(parts) < 2:
+        return name
+    return f"{parts[-1]}, {' '.join(parts[:-1])}"
+
+
+def stored_last_name_key(display_name):
+    """Sort key for a 'Last, First' formatted name: the text before the first comma."""
+    display_name = display_name.strip()
+    if ',' in display_name:
+        return display_name.split(',', 1)[0].strip().casefold()
+    return display_name.casefold()
+
+
+def normalize_name_list_field(raw):
+    """
+    Normalize a raw ';'-delimited personal-name-list tag value for storage:
+    - Split on ';'
+    - Flip each person to 'Last, First'
+    - Drop exact duplicates (post-flip)
+    - Sort alphabetically by last name
+    - Rejoin with '; '
+
+    Used for any multi-valued tag whose people are stored 'Last, First'
+    (classical's Soloists and Composer).
+
+    Args:
+        raw (str): A ';'-delimited tag value, e.g. "Isaac Stern; Ax, Emmanuel".
+
+    Returns:
+        str: The people, normalized, deduped, sorted, and rejoined with
+            '; '. Empty/None input passes through unchanged.
+    """
+    if not raw:
+        return raw
+    people = []
+    seen = set()
+    for part in raw.split(';'):
+        part = part.strip()
+        if not part:
+            continue
+        flipped = flip_to_last_first(part)
+        if flipped not in seen:
+            seen.add(flipped)
+            people.append(flipped)
+    if not people:
+        return raw
+    people.sort(key=stored_last_name_key)
+    return '; '.join(people)
+
+
+def stage_normalized_field(audio, tag_key, normalize_fn):
+    """
+    Stage normalize_fn's transform on one open FLAC tag in place if it
+    changes the value. Does not save -- same staging contract as trim_tags.
+
+    Args:
+        audio (FLAC): An already-open mutagen FLAC handle.
+        tag_key (str): Tag key to read and, if changed, write back.
+        normalize_fn (callable): Takes the current string value, returns
+            the normalized value.
+
+    Returns:
+        bool: True if the tag was changed.
+    """
+    current = get_tag(audio, tag_key)
+    if not current:
+        return False
+    normalized = normalize_fn(current)
+    if normalized == current:
+        return False
+    audio[tag_key] = normalized
+    return True

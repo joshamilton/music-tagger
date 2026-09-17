@@ -139,6 +139,17 @@ Recording Metadata
 - `TrackNumber`: Position on disc
 - `Title`: Title of the song
 
+## Multi-Valued tags
+
+Some tags can hold more than one value:
+- Classical: `Composer` and `Soloists`
+- Popular: `Artist` and `AlbumArtist`
+Each is stored as a single Vorbis comment as a `; `-separated list, sorted alphabetically.
+
+Standardize mode collapses any tag it finds with more than one comment into a single `; `-joined one.
+- `dry-run`/`live`'s bulk-retag companion CSVs list each tag value as its own row, not the whole joined string, so a correction only has to name the one entry that's wrong.
+- `catalog`'s XLSX export splits a multi-valued tag into one row per value in any summary tab that includes it.
+
 ## Usage
 All commands are invoked through `python src/tagger.py <command> ...`.
 
@@ -431,7 +442,8 @@ python src/tagger.py standardize \
 `live` mode applies every fix in the list below automatically, then writes a report to `--output-file` of whatever is left needing human review. See "Reviewing reports" for what that file contains, then "Apply mode" for how to apply the fixes. If you would rather see everything before anything changes, run `dry-run` first: it runs the exact same checks as `live` but touches nothing, so its report includes rows a `live` run would have already fixed on its own.
 
 The following violations are fixed automatically by `--mode live`, for both library types:
-- Soloists tag normalization (classical: reordered to "Last, First", sorted, duplicates removed) or `ARTIST`/`ALBUMARTIST` sorting (popular: semicolon list, each name sorted alphabetically -- no reordering to "Last, First")
+- A tag holding more than one raw value is collapsed into a single `; `-joined comment
+- Soloists/Composer tag normalization (classical: each person reordered to "Last, First", sorted, duplicates removed) or `ARTIST`/`ALBUMARTIST` sorting (popular: semicolon list, each name sorted alphabetically -- no reordering to "Last, First")
 - `GENRE`, `ARTIST`, `ALBUMARTIST`, `ALBUM`, `TITLE` TitleCased (popular only; `GENRE` only when doing so is what makes it valid -- an already-valid value like `R&B` is never touched)
 - Leading/trailing whitespace trimmed from every tag expected to hold a string, and from the album folder name (Artist folder name too, for popular)
 - Disc-folder renames

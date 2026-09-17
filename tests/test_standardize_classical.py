@@ -31,10 +31,9 @@ from src.standardize_classical import (
     collect_track_tags,
     format_conductor,
     format_soloists,
-    flip_to_last_first,
     join_observed,
     most_common_or_tie,
-    normalize_soloists_field,
+    normalize_name_list_field,
     read_report_file_list,
     resolve_album_list,
     resolve_album_title,
@@ -42,7 +41,6 @@ from src.standardize_classical import (
     run_dry_run,
     run_live,
     write_report_csv,
-    _stage_soloists_normalization,
 )
 
 ################################################################################
@@ -106,23 +104,6 @@ def test_format_soloists_flip_sort_join():
 def test_format_soloists_one_and_two():
     assert format_soloists("Stern, Isaac") == "Isaac Stern"
     assert format_soloists(None) is None
-
-
-def test_flip_to_last_first():
-    assert flip_to_last_first("Isaac Stern") == "Stern, Isaac"
-    assert flip_to_last_first("Stern, Isaac") == "Stern, Isaac"
-
-
-def test_normalize_soloists_field_flip_sort_join():
-    assert normalize_soloists_field("Isaac Stern; Ax, Emmanual") == "Ax, Emmanual; Stern, Isaac"
-
-
-def test_normalize_soloists_field_dedupes_after_flip():
-    assert normalize_soloists_field("Isaac Stern; Stern, Isaac") == "Stern, Isaac"
-
-
-def test_normalize_soloists_field_empty_input():
-    assert normalize_soloists_field('') == ''
 
 
 def test_format_conductor_flip():
@@ -243,20 +224,6 @@ def test_analyze_one_album_no_tags_at_all(tmp_path):
     assert 'no readable FLAC tags' in row['flag_reason']
 
 ################################################################################
-### _stage_soloists_normalization
-################################################################################
-
-def test_stage_soloists_normalization_reorders():
-    audio = FakeAudio({'Soloists': ['Isaac Stern; Ax, Emmanual']})
-    assert _stage_soloists_normalization(audio) is True
-    assert audio.tags['Soloists'] == ['Ax, Emmanual; Stern, Isaac']
-
-
-def test_stage_soloists_normalization_noop_when_sorted():
-    audio = FakeAudio({'Soloists': ['Ax, Emmanual; Stern, Isaac']})
-    assert _stage_soloists_normalization(audio) is False
-
-################################################################################
 ### apply_one_album
 ################################################################################
 
@@ -314,6 +281,37 @@ def test_apply_one_album_normalizes_soloists_and_saves_once(tmp_path, mocker):
     apply_one_album(str(album))
 
     assert audio.tags['Soloists'] == ['Ax, Emmanual; Stern, Isaac']
+    assert audio.saved == 1
+
+
+def test_apply_one_album_normalizes_composer_and_saves_once(tmp_path, mocker):
+    album = tmp_path / "Album"
+    track, audio = _clean_track(
+        album, "01 - Track.flac",
+        **{'Composer': ['Strauss, Johann II;Strauss, Josef'], 'Album': ['Waltzes and Polkas']},
+    )
+    mocker.patch('src.standardize_classical.FLAC', return_value=audio)
+
+    apply_one_album(str(album))
+
+    assert audio.tags['Composer'] == ['Strauss, Johann II; Strauss, Josef']
+    assert audio.saved == 1
+
+
+def test_apply_one_album_collapses_a_raw_multivalue_composer_tag(tmp_path, mocker):
+    # Two native Composer comments (never through a standardize live pass
+    # before) -- collapsed to one joined comment and normalized, all in
+    # the same open/save pass.
+    album = tmp_path / "Album"
+    track, audio = _clean_track(
+        album, "01 - Track.flac",
+        **{'Composer': ['Strauss, Johann II', 'Josef Strauss'], 'Album': ['Waltzes and Polkas']},
+    )
+    mocker.patch('src.standardize_classical.FLAC', return_value=audio)
+
+    apply_one_album(str(album))
+
+    assert audio.tags['Composer'] == ['Strauss, Johann II; Strauss, Josef']
     assert audio.saved == 1
 
 
@@ -603,10 +601,16 @@ def test_resolve_album_list_falls_back_to_discovery(tmp_path):
 ### CLASSICAL_RETAG_KINDS registration
 ################################################################################
 
-def test_classical_retag_kinds_soloist_uses_normalize_soloists_field():
+def test_classical_retag_kinds_soloist_uses_normalize_name_list_field():
     soloist_kind = next(k for k in CLASSICAL_RETAG_KINDS if k.key == 'soloist')
-    assert soloist_kind.split_semicolon is True
-    assert soloist_kind.normalize is normalize_soloists_field
+    assert soloist_kind.groups[0].split_semicolon is True
+    assert soloist_kind.normalize is normalize_name_list_field
+
+
+def test_classical_retag_kinds_composer_uses_normalize_name_list_field():
+    composer_kind = next(k for k in CLASSICAL_RETAG_KINDS if k.key == 'composer')
+    assert composer_kind.groups[0].split_semicolon is True
+    assert composer_kind.normalize is normalize_name_list_field
 
 
 def test_classical_retag_kinds_cover_album_orchestra_conductor_soloist_composer_arranger_genre():

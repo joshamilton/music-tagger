@@ -80,7 +80,13 @@ import retag
 from retag import RetagGroup, RetagKind
 from schema import get_schema
 from standardize import SHARED_FIELDNAMES, read_report_file_list, resolve_album_list, write_report_csv
-from tag_normalize import split_and_alphabetize, titlecase_or_leave, titlecase_value, trim_tags
+from tag_normalize import (
+    collapse_multivalue_tags,
+    split_and_alphabetize,
+    titlecase_or_leave,
+    titlecase_value,
+    trim_tags,
+)
 from utils import (
     ALBUM_MILESTONE_INTERVAL,
     earliest_year,
@@ -146,7 +152,7 @@ POPULAR_RETAG_KINDS = (
     RetagKind(
         key='artist', original_col='original_artist', new_col='new_artist',
         groups=(
-            RetagGroup('artist', ('ARTIST',), 'ARTIST', native_multivalue=True),
+            RetagGroup('artist', ('ARTIST',), 'ARTIST', split_semicolon=True),
             RetagGroup('album_artist', ('ALBUMARTIST', 'ALBUM ARTIST'), 'ALBUMARTIST'),
         ),
     ),
@@ -1271,7 +1277,10 @@ def _stage_titlecase(audio, schema):
         already-valid value is never touched).
       - ARTIST/ALBUMARTIST are treated as a semicolon-delimited list:
         TitleCased per name and sorted alphabetically (no "Last, First"
-        reordering -- that stays manual, via the bulk-retag CSV).
+        reordering -- that stays manual, via the bulk-retag CSV), then
+        written back as one joined string -- a tag with more than one raw
+        value collapses to a single comment here even if
+        collapse_multivalue_tags hasn't already run.
       - ALBUM/TITLE are TitleCased as a single string.
 
     Returns:
@@ -1306,9 +1315,9 @@ def _stage_titlecase(audio, schema):
             continue
         values = list(audio.tags[key])
         joined = '; '.join(values)
-        sorted_values = [v.strip() for v in split_and_alphabetize(joined).split(';') if v.strip()]
-        if sorted_values != values:
-            audio[key] = sorted_values
+        sorted_joined = split_and_alphabetize(joined)
+        if sorted_joined != joined:
+            audio[key] = sorted_joined
             changed = True
 
     return changed
@@ -1413,7 +1422,9 @@ def process_album_live(album_path, root_dir, schema):
 def _apply_album_tag_edits(track_tags, plan, tier1_only, schema):
     """
     Apply, to each track's already-open FLAC (from
-    collect_album_tracks(keep_audio=True)): the whitespace trim (every
+    collect_album_tracks(keep_audio=True)): the multi-value collapse
+    (every string tag holding more than one raw value, via
+    tag_normalize.collapse_multivalue_tags), the whitespace trim (every
     string tag, via tag_normalize.trim_tags), TitleCase and ARTIST/
     ALBUMARTIST sorting (_stage_titlecase), and the disc/track
     pad_targets (always) plus tag_targets (unless tier1_only). Saves once
@@ -1439,7 +1450,9 @@ def _apply_album_tag_edits(track_tags, plan, tier1_only, schema):
                 errors.append(f"{path}: failed to open ({e})")
                 continue
 
-        changed = trim_tags(audio, POPULAR_TRIM_KEYS)
+        changed = collapse_multivalue_tags(audio, POPULAR_TRIM_KEYS)
+        if trim_tags(audio, POPULAR_TRIM_KEYS):
+            changed = True
         if _stage_titlecase(audio, schema):
             changed = True
         if 'discnumber' in file_targets and stage_disc_number(audio, file_targets['discnumber']):

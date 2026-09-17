@@ -32,7 +32,12 @@ from retag import RetagGroup, RetagKind
 import retag
 from schema import get_schema
 from standardize import SHARED_FIELDNAMES, read_report_file_list, resolve_album_list, write_report_csv
-from tag_normalize import trim_tags
+from tag_normalize import (
+    collapse_multivalue_tags,
+    normalize_name_list_field,
+    stage_normalized_field,
+    trim_tags,
+)
 from utils import (
     ALBUM_MILESTONE_INTERVAL,
     earliest_year,
@@ -214,31 +219,12 @@ def flip_to_first_last(name):
     return name
 
 
-def flip_to_last_first(name):
-    """Convert 'First Last' to 'Last, First'; leave names already containing a comma as-is."""
-    name = name.strip()
-    if ',' in name:
-        return name
-    parts = name.split()
-    if len(parts) < 2:
-        return name
-    return f"{parts[-1]}, {' '.join(parts[:-1])}"
-
-
 def last_name_key(display_name):
     """Sort key: last whitespace token, case-insensitive."""
     parts = display_name.strip().split()
     if not parts:
         return ''
     return parts[-1].casefold()
-
-
-def stored_last_name_key(display_name):
-    """Sort key for a 'Last, First' formatted name: the text before the first comma."""
-    display_name = display_name.strip()
-    if ',' in display_name:
-        return display_name.split(',', 1)[0].strip().casefold()
-    return display_name.casefold()
 
 
 def format_soloists(soloists_raw):
@@ -265,33 +251,6 @@ def format_soloists(soloists_raw):
     if len(people) == 2:
         return f"{people[0]} and {people[1]}"
     return f"{', '.join(people[:-1])}, and {people[-1]}"
-
-
-def normalize_soloists_field(soloists_raw):
-    """
-    Normalize a raw Soloists tag value for storage:
-    - Split on ';'
-    - Flip each person to 'Last, First'
-    - Drop exact duplicates (post-flip)
-    - Sort alphabetically by last name
-    - Rejoin with '; '
-    """
-    if not soloists_raw:
-        return soloists_raw
-    people = []
-    seen = set()
-    for part in soloists_raw.split(';'):
-        part = part.strip()
-        if not part:
-            continue
-        flipped = flip_to_last_first(part)
-        if flipped not in seen:
-            seen.add(flipped)
-            people.append(flipped)
-    if not people:
-        return soloists_raw
-    people.sort(key=stored_last_name_key)
-    return '; '.join(people)
 
 
 def format_conductor(conductor_raw):
@@ -346,12 +305,13 @@ CLASSICAL_RETAG_KINDS = (
     ),
     RetagKind(
         key='soloist', original_col='original_soloist', new_col='new_soloist',
-        groups=(RetagGroup('soloists', ('Soloists',), 'Soloists'),),
-        split_semicolon=True, normalize=normalize_soloists_field,
+        groups=(RetagGroup('soloists', ('Soloists',), 'Soloists', split_semicolon=True),),
+        normalize=normalize_name_list_field,
     ),
     RetagKind(
         key='composer', original_col='original_composer', new_col='new_composer',
-        groups=(RetagGroup('composer', ('Composer', 'composer'), 'Composer'),),
+        groups=(RetagGroup('composer', ('Composer', 'composer'), 'Composer', split_semicolon=True),),
+        normalize=normalize_name_list_field,
     ),
     RetagKind(
         key='arranger', original_col='original_arranger', new_col='new_arranger',
@@ -507,25 +467,6 @@ def analyze_one_album(album_path, track_tags=None, disc_records=None):
 ### Live per-album processing
 ################################################################################
 
-def _stage_soloists_normalization(audio):
-    """
-    Reorder an open FLAC's Soloists tag in place if it is not already
-    canonical (each person 'Last, First', exact duplicates dropped, sorted
-    by last name). Does not save.
-
-    Returns:
-        bool: True if the tag was changed.
-    """
-    current = get_tag(audio, 'Soloists')
-    if not current:
-        return False
-    normalized = normalize_soloists_field(current)
-    if normalized == current:
-        return False
-    audio['Soloists'] = normalized
-    return True
-
-
 def _open_and_read_album(album_path):
     """One walk of album_path: open every FLAC, read its naming tags and
     disc/track fields, and keep the open handle for staging.
@@ -568,10 +509,12 @@ def apply_one_album(album_path):
     Standardize one album with a single open per FLAC file, then compute
     and apply its final report row:
 
-      1. open each FLAC once: normalize the Soloists tag, trim leading/
-         trailing whitespace on every classical tag, and apply the
-         DiscNumber/TrackNumber tiered plan (disc_track.py) -- rename each
-         track file to match its final TrackNumber.
+      1. open each FLAC once: collapse any tag holding more than one raw
+         value into a single ';'-joined comment, normalize the Soloists
+         and Composer tags, trim leading/trailing whitespace on every
+         classical tag, and apply the DiscNumber/TrackNumber tiered plan
+         (disc_track.py) -- rename each track file to match its final
+         TrackNumber.
       2. rename CUE/LOG files to match the Album tag (cue_log.apply_cue_log).
       3. rename disc folders to "Disc N" and delete an empty non-disc
          subfolder -- skipped while the album is disc/track-blocked.
@@ -599,7 +542,11 @@ def apply_one_album(album_path):
         )
 
     for path, audio in opened:
-        changed = _stage_soloists_normalization(audio)
+        changed = collapse_multivalue_tags(audio, CLASSICAL_TRIM_KEYS)
+        if stage_normalized_field(audio, 'Soloists', normalize_name_list_field):
+            changed = True
+        if stage_normalized_field(audio, 'Composer', normalize_name_list_field):
+            changed = True
         if trim_tags(audio, CLASSICAL_TRIM_KEYS):
             changed = True
 
