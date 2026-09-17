@@ -1,0 +1,11 @@
+services:
+  music-tagger:
+    build: .
+    image: music-tagger:latest
+    container_name: music-tagger
+    group_add:
+      - "${MUSIC_GID}"
+    volumes:
+      - /path/to/your/music/library:/music   # edit to the NAS's real library path
+    command: sleep infinity
+    restart: unless-stopped

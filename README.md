@@ -51,6 +51,54 @@ mamba env create -f config/music-tagger.yml
 mamba activate music-tagger
 ```
 
+## Running in Docker on a Synology NAS
+
+Music files on an NAS are normally reached over a network share (SMB/AFP), which is slow for a large collection. Running the tool in a container on the NAS itself, against its local disk, removes that network bottleneck.
+
+### One-time setup
+Add an entry for the NAS to your local machine's `~/.ssh/config` (key-based auth):
+```
+Host synology-nas
+    HostName <nas-ip-or-hostname>
+    User <your-nas-username>
+    IdentityFile <path-to-your-ssh-key>
+```
+
+Create a Docker context on your local machine that points at the NAS over that SSH connection, and make it the active context:
+```bash
+docker context create synology --docker "host=ssh://synology-nas"
+docker context use synology
+```
+
+Edit `docker-compose.yml` and change the `/volume1/music` line to the real path of your music library on the NAS.
+
+The container needs to belong to a group the Synology ACL grants access to. Check the ACL on your music library folder:
+```bash
+synoacltool -get /path/to/your/music/library
+```
+Look for a `group:<name>:allow:...rwx...` entry and note that group's gid. Copy `.env.example` to `.env` and set `MUSIC_GID` to it. This adds the container to that group, so it can read and write the mounted library.
+
+### Deploy from your local machine
+```bash
+./deploy.sh
+```
+This builds the image on the NAS's Docker daemon from your local machine's current checkout, and (re)starts the container. Re-run it after any code change you want reflected on the NAS.
+
+### Connect VS Code (Attach to Running Container)
+Open the Command Palette and run "Dev Containers: Attach to Running Container...", then select `music-tagger`.
+
+### Run the tool
+From a terminal in the attached VS Code window, run the tool as usual but against `/music`:
+```bash
+python /workspace/src/tagger.py standardize --library-type popular --mode live --dir /music/{classical, popular}/ --output-file /music/{classical, popular}/standardize-popular.csv
+```
+
+### Stopping
+```bash
+docker --context synology compose down
+docker context use default
+```
+
 ## Tag Fields
 Both schemas (`classical` and `popular`) live in `config/library-schema.yml`. The `--library-type` flag specifies which to use. `write` writes each non-empty Excel column as a FLAC Vorbis comment using these exact field names:
 

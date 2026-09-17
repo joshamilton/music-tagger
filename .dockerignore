@@ -1,0 +1,11 @@
+*.xlsx
+.claude
+.coverage
+.DS_Store
+.git
+.github
+.vscode
+__pycache__
+*.pyc
+.pytest_cache
+logs

@@ -1,6 +1,10 @@
 *.xlsx
-.DS_Store
+.claude
 .coverage
+.DS_Store
+.env
 .vscode
 __pycache__
+*.pyc
+.pytest_cache
 logs
