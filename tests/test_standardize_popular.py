@@ -152,6 +152,17 @@ def test_canonical_artist_name_maps_ascii_colon_and_backslash_to_slash():
     assert canonical_artist_name('AC\\DC') == 'AC/DC'
 
 
+def test_canonical_artist_name_maps_samba_catia_placeholders():
+    # Samba's vfs_catia mapping writes a character illegal on SMB/Windows
+    # (typed into a folder name from a Mac client) as a Private-Use-Area
+    # placeholder instead of the literal character -- see
+    # canonical_artist_name's docstring. U+F022 stands in for '/', so the
+    # on-disk 'ACDC' folder must fold to the same form as the tag
+    # 'AC/DC'; U+F029 stands in for a trailing '.', as in 'H.E.R.'.
+    assert canonical_artist_name('ACDC') == 'AC/DC'
+    assert canonical_artist_name('H.E.R') == 'H.E.R.'
+
+
 def test_map_album_colons_maps_ascii_colon_and_slashes_only():
     assert map_album_colons('Volume 2: The Sessions') == 'Volume 2 - The Sessions'
     assert map_album_colons('A/B') == 'A-B'
@@ -635,6 +646,27 @@ def test_stage_titlecase_leaves_an_already_sorted_multivalue_artist_tag_untouche
     audio = _FakeAudio({'ARTIST': ['Pixies', 'The Who']})
     assert _stage_titlecase(audio, SCHEMA) is False
     assert audio.tags['ARTIST'] == ['Pixies', 'The Who']
+
+
+def test_stage_titlecase_leaves_an_exception_artist_untouched():
+    # 'ABBA' is a real entry in config/library-schema.yml's
+    # titlecase_exceptions.artist -- without it, titlecase would mangle
+    # this to 'Abba' (see tag_normalize.titlecase_unless_excepted).
+    audio = _FakeAudio({'ARTIST': ['ABBA']})
+    assert _stage_titlecase(audio, SCHEMA) is False
+    assert audio.tags['ARTIST'] == ['ABBA']
+
+
+def test_stage_titlecase_leaves_an_exception_album_artist_untouched():
+    audio = _FakeAudio({'ALBUMARTIST': ['AC/DC']})
+    assert _stage_titlecase(audio, SCHEMA) is False
+    assert audio.tags['ALBUMARTIST'] == ['AC/DC']
+
+
+def test_stage_titlecase_still_sorts_a_list_containing_an_exception():
+    audio = _FakeAudio({'ARTIST': ['the who; ABBA']})
+    assert _stage_titlecase(audio, SCHEMA) is True
+    assert audio.tags['ARTIST'] == ['ABBA; The Who']
 
 
 def test_popular_trim_keys_excludes_disc_and_track_number():

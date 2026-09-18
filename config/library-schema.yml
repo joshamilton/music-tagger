@@ -241,6 +241,22 @@ popular:
       - Nordic Folk
       - Reggae
       - World Music
+  # Values that TitleCase must leave untouched, per tag. Reviewed by hand
+  # after `standardize --mode live` over-corrected real names (e.g. ABBA ->
+  # Abba, AC/DC -> Ac/Dc); keyed by field name so another field can carry
+  # its own list later. GENRE has no entry here -- `genres:` above already
+  # gates GENRE's TitleCase via titlecase_or_leave.
+  titlecase_exceptions:
+    artist:
+      - ABBA
+      - AC/DC
+      - Drive-By Truckers
+      - "Drivin' 'n' Cryin'"
+      - GA-20
+      - "Guns 'n' Roses"
+      - HAIM
+      - IQ
+      - fun.
   catalog_fields:
     - {name: Artist, keys: [ARTIST], multivalue: true}
     - {name: Album Artist, keys: [ALBUMARTIST, "ALBUM ARTIST"]}

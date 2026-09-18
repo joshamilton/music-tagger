@@ -100,6 +100,9 @@ class LibrarySchema:
             belongs to.
         allowed_groupings (frozenset): Allowed Grouping folder names (the
             folder directly under Artist). Empty for classical.
+        titlecase_exceptions (dict): Tag field name (e.g. 'artist') ->
+            frozenset of values TitleCase must leave untouched. Empty for
+            classical, which has no TitleCase step.
     """
     library_type: str
     allowed_tags: list
@@ -114,6 +117,7 @@ class LibrarySchema:
     allowed_genres: frozenset
     genre_to_super_genre: dict
     allowed_groupings: frozenset
+    titlecase_exceptions: dict
 
 
 def _parse_catalog_fields(raw_fields):
@@ -244,6 +248,10 @@ def _build_schema(library_type, raw):
         allowed_groupings=frozenset(
             normalize_nfc(name) for name in (raw.get('groupings') or [])
         ),
+        titlecase_exceptions={
+            field: frozenset(normalize_nfc(value) for value in (values or []))
+            for field, values in (raw.get('titlecase_exceptions') or {}).items()
+        },
     )
 
 

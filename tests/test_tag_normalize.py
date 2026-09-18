@@ -17,6 +17,7 @@ from src.tag_normalize import (
     split_and_alphabetize,
     stage_normalized_field,
     titlecase_or_leave,
+    titlecase_unless_excepted,
     titlecase_value,
     trim_tags,
 )
@@ -168,6 +169,27 @@ def test_titlecase_or_leave_passes_through_empty_and_none():
     assert titlecase_or_leave(None, ALLOWED_GENRES) is None
 
 ################################################################################
+### titlecase_unless_excepted (the ARTIST TitleCase-unless-excepted rule)
+################################################################################
+
+ARTIST_EXCEPTIONS = {'ABBA', 'AC/DC', "Guns 'n' Roses"}
+
+
+def test_titlecase_unless_excepted_leaves_an_exception_untouched():
+    # "AC/DC" titlecases to "Ac/Dc" (per the titlecase package's own
+    # rules); an excepted value must never be mangled by a blind pass.
+    assert titlecase_unless_excepted('AC/DC', ARTIST_EXCEPTIONS) == 'AC/DC'
+
+
+def test_titlecase_unless_excepted_titlecases_a_non_exception():
+    assert titlecase_unless_excepted('the who', ARTIST_EXCEPTIONS) == 'The Who'
+
+
+def test_titlecase_unless_excepted_passes_through_empty_and_none():
+    assert titlecase_unless_excepted('', ARTIST_EXCEPTIONS) == ''
+    assert titlecase_unless_excepted(None, ARTIST_EXCEPTIONS) is None
+
+################################################################################
 ### split_and_alphabetize
 ################################################################################
 
@@ -199,6 +221,19 @@ def test_split_and_alphabetize_does_not_reorder_to_last_first():
     # No "Last, First" / band-name reformatting -- that's manual-review only.
     result = split_and_alphabetize('Dave Matthews Band; The Marshall Tucker Band')
     assert result == 'Dave Matthews Band; The Marshall Tucker Band'
+
+
+def test_split_and_alphabetize_leaves_exceptions_untouched():
+    result = split_and_alphabetize('ac/dc; the who', exceptions={'ac/dc'})
+    # "ac/dc" is left exactly as given (not even TitleCased), since it's
+    # matched and skipped before titlecase() ever runs on it; "the who" is
+    # not an exception and TitleCases as usual.
+    assert result == 'ac/dc; The Who'
+
+
+def test_split_and_alphabetize_exceptions_default_titlecases_everything():
+    result = split_and_alphabetize('ac/dc; the who')
+    assert result == 'Ac/Dc; The Who'
 
 ################################################################################
 ### flip_to_last_first

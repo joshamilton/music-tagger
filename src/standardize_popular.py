@@ -188,18 +188,50 @@ def map_album_colons(text):
     return sanitize_path_component(text)
 
 
+# This library is served over Samba/SMB (Synology). A character illegal on
+# SMB/Windows, typed into a folder name from a Mac client, is written to
+# disk by Samba's vfs_catia character mapping as a Unicode Private-Use-Area
+# placeholder instead of the literal character -- e.g. the on-disk 'AC/DC'
+# folder is actually 'ACDC' (U+F022 standing in for '/'), and a name
+# ending in '.' (like 'H.E.R.') is stored with a trailing U+F029 standing
+# in for that '.', since a trailing dot isn't legal on Windows/SMB either.
+# Maps every catia placeholder back to the real character it stands for.
+_CATIA_PLACEHOLDERS = {
+    '': '"',
+    '': '*',
+    '': '/',
+    '': '<',
+    '': '>',
+    '': ':',
+    '': '?',
+    '': '\\',
+    '': '|',
+    '': '.',
+}
+
+
 def canonical_artist_name(name):
     """
     Fold an Artist folder name and an ARTIST / ALBUMARTIST tag value to one
     form so a folder name can be compared to a tag.
 
-    macOS Finder stores a '/' typed into a folder name as an ASCII ':' on
-    the POSIX filesystem (and shows it back as '/'); a folder name can
-    never hold a literal '/'. Map ':' -- and '\\', the Windows-safe
-    equivalent -- back to '/' so the folder 'AC:DC' matches the tag
-    'AC/DC'. A real colon in a popular-library folder name is written with
-    the full-width colon ':' (U+FF1A), which is left untouched.
+    Two distinct illegal-character workarounds can show up in a folder name
+    here, and both are undone before comparing:
+      - macOS Finder stores a '/' typed into a folder name as an ASCII ':'
+        on the POSIX filesystem (and shows it back as '/'); a folder name
+        can never hold a literal '/'. Map ':' -- and '\\', the Windows-safe
+        equivalent -- back to '/' so the folder 'AC:DC' matches the tag
+        'AC/DC'. A real colon in a popular-library folder name is written
+        with the full-width colon ':' (U+FF1A), which is left untouched.
+      - Samba's vfs_catia mapping (see _CATIA_PLACEHOLDERS) writes any of
+        '"*/<>:?\\|' or a trailing '.' as a Private-Use-Area placeholder
+        character instead of the literal character, when a folder name
+        carrying one of those is created from a Mac client over SMB. Every
+        placeholder is mapped back to its real character here too, so e.g.
+        the on-disk 'ACDC' folder matches the tag 'AC/DC'.
     """
+    for placeholder, real_char in _CATIA_PLACEHOLDERS.items():
+        name = name.replace(placeholder, real_char)
     return name.replace(':', '/').replace('\\', '/')
 
 
@@ -1276,11 +1308,12 @@ def _stage_titlecase(audio, schema):
       - GENRE uses titlecase_or_leave against schema.allowed_genres (an
         already-valid value is never touched).
       - ARTIST/ALBUMARTIST are treated as a semicolon-delimited list:
-        TitleCased per name and sorted alphabetically (no "Last, First"
-        reordering -- that stays manual, via the bulk-retag CSV), then
-        written back as one joined string -- a tag with more than one raw
-        value collapses to a single comment here even if
-        collapse_multivalue_tags hasn't already run.
+        TitleCased per name (except a name in schema.titlecase_exceptions
+        ['artist'], left untouched -- see config/library-schema.yml) and
+        sorted alphabetically (no "Last, First" reordering -- that stays
+        manual, via the bulk-retag CSV), then written back as one joined
+        string -- a tag with more than one raw value collapses to a single
+        comment here even if collapse_multivalue_tags hasn't already run.
       - ALBUM/TITLE are TitleCased as a single string.
 
     Returns:
@@ -1309,13 +1342,14 @@ def _stage_titlecase(audio, schema):
             audio[key] = new_values
             changed = True
 
+    artist_exceptions = schema.titlecase_exceptions.get('artist', frozenset())
     for label in ('artist', 'albumartist', 'album artist'):
         key = lower_map.get(label)
         if not key:
             continue
         values = list(audio.tags[key])
         joined = '; '.join(values)
-        sorted_joined = split_and_alphabetize(joined)
+        sorted_joined = split_and_alphabetize(joined, exceptions=artist_exceptions)
         if sorted_joined != joined:
             audio[key] = sorted_joined
             changed = True

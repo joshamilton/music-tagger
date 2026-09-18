@@ -103,6 +103,31 @@ def titlecase_value(value):
     return titlecase(value)
 
 
+def titlecase_unless_excepted(value, exceptions):
+    """
+    TitleCase value, unless it's exactly one of exceptions.
+
+    The open-ended counterpart to titlecase_or_leave: most values (e.g.
+    ARTIST names) don't come from a closed vocabulary, so there's nothing to
+    validate the TitleCase result against. Instead, a short, explicit list
+    of values (see config/library-schema.yml's titlecase_exceptions) is
+    passed straight through untouched -- e.g. 'ABBA' or 'AC/DC', which the
+    titlecase package's own capitalization rules would otherwise mangle.
+
+    Args:
+        value (str): The tag value to consider.
+        exceptions (Container): Values to leave untouched.
+
+    Returns:
+        str: value unchanged if it's in exceptions, else its TitleCased form.
+    """
+    if not value:
+        return value
+    if value in exceptions:
+        return value
+    return titlecase(value)
+
+
 def titlecase_or_leave(value, allowed_values):
     """
     TitleCase value only when doing so is what makes it match one of
@@ -132,7 +157,7 @@ def titlecase_or_leave(value, allowed_values):
     return value
 
 
-def split_and_alphabetize(value, *, titlecase_each=True):
+def split_and_alphabetize(value, *, titlecase_each=True, exceptions=frozenset()):
     """
     Split a semicolon-delimited value into tokens, trim (and by default
     TitleCase) each token, sort alphabetically (case-insensitive), and
@@ -146,6 +171,9 @@ def split_and_alphabetize(value, *, titlecase_each=True):
         value (str): A semicolon-delimited tag value, e.g. "the who; pixies".
         titlecase_each (bool): Whether to TitleCase each token before
             sorting (default True).
+        exceptions (Container): Tokens to leave untouched instead of
+            TitleCasing (see titlecase_unless_excepted). Only consulted
+            when titlecase_each is True.
 
     Returns:
         str: The tokens, TitleCased (if requested), sorted, and rejoined
@@ -157,7 +185,7 @@ def split_and_alphabetize(value, *, titlecase_each=True):
     if not tokens:
         return value
     if titlecase_each:
-        tokens = [titlecase_value(token) for token in tokens]
+        tokens = [titlecase_unless_excepted(token, exceptions) for token in tokens]
     tokens.sort(key=str.casefold)
     return '; '.join(tokens)
 

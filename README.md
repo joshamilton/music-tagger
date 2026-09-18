@@ -434,7 +434,7 @@ python src/tagger.py standardize \
 - `ALBUM` and `DATE` must agree across an album's tracks
 - The `[YYYY] ALBUM` name must be unique for a given artist (keyed on `ALBUMARTIST`, or `ARTIST` where there is none)
 - Multi-valued `ARTIST` and `ALBUMARTIST` are semicolon-delimited lists, each name sorted alphabetically
-- `GENRE`, `ARTIST`, `ALBUMARTIST`, `ALBUM`, and `TITLE` are TitleCased
+- `GENRE`, `ARTIST`, `ALBUMARTIST`, `ALBUM`, and `TITLE` are TitleCased, except a name listed in `config/library-schema.yml`'s `titlecase_exceptions` (e.g. `ABBA`, `AC/DC`), which is left exactly as written
 - The standards in `Both Libraries` also apply
 
 #### How fixes are applied
@@ -444,7 +444,7 @@ python src/tagger.py standardize \
 The following violations are fixed automatically by `--mode live`, for both library types:
 - A tag holding more than one raw value is collapsed into a single `; `-joined comment
 - Soloists/Composer tag normalization (classical: each person reordered to "Last, First", sorted, duplicates removed) or `ARTIST`/`ALBUMARTIST` sorting (popular: semicolon list, each name sorted alphabetically -- no reordering to "Last, First")
-- `GENRE`, `ARTIST`, `ALBUMARTIST`, `ALBUM`, `TITLE` TitleCased (popular only; `GENRE` only when doing so is what makes it valid -- an already-valid value like `R&B` is never touched)
+- `GENRE`, `ARTIST`, `ALBUMARTIST`, `ALBUM`, `TITLE` TitleCased (popular only; `GENRE` only when doing so is what makes it valid -- an already-valid value like `R&B` is never touched; a name in `config/library-schema.yml`'s `titlecase_exceptions` is never touched either)
 - Leading/trailing whitespace trimmed from every tag expected to hold a string, and from the album folder name (Artist folder name too, for popular)
 - Disc-folder renames
 - `DISCNUMBER` set to match its folder
