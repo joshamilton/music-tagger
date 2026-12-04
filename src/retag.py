@@ -3,7 +3,7 @@
 ### Copyright (c) 2026, Joshua J Hamilton
 ### Shared bulk-retag engine for standardize: exporting the distinct
 ### values of a set of tags for review, and applying a hand-edited
-### original -> new mapping back across every FLAC under a directory.
+### original -> new mapping back across every FLAC or MP3 under a directory.
 ###
 ### A RetagKind describes one bulk-retaggable field (e.g. classical's
 ### Soloist, or popular's Artist). standardize_classical.py and
@@ -19,14 +19,15 @@ import csv
 import logging
 import os
 from dataclasses import dataclass
+from typing import Any, Callable, Iterable, Optional
 
-from mutagen.flac import FLAC
 from tqdm import tqdm
 
+from audio_backend import AudioFile, open_audio
 from utils import (
     TRACK_MILESTONE_INTERVAL,
     album_folder_for_file,
-    find_flac_files,
+    find_audio_files,
     get_tag,
 )
 
@@ -52,21 +53,21 @@ class RetagGroup:
     that.
 
     Attributes:
-        record_key (str): Key in a caller's already-collected per-track
+        record_key: Key in a caller's already-collected per-track
             tag dict (e.g. 'soloists', 'artist') -- add_track_to_uniques
-            reads from this dict rather than re-opening a FLAC.
-        read_keys (tuple): Vorbis key aliases to re-read from an open
-            FLAC on apply (get_tag semantics: first non-empty wins
+            reads from this dict rather than re-opening a file.
+        read_keys: Vorbis key aliases to re-read from an open
+            FLAC or MP3 on apply (get_tag semantics: first non-empty wins
             across aliases).
-        write_key (str): The canonical Vorbis key written back.
-        split_semicolon (bool): True when this group's one string value
+        write_key: The canonical Vorbis key written back.
+        split_semicolon: True when this group's one string value
             is itself a ';'-joined token list (e.g. Soloists, or
             popular's Artist group within its Artist/AlbumArtist kind --
             AlbumArtist is always a single filing name, so it stays
             False even though it shares a kind with Artist).
     """
     record_key: str
-    read_keys: tuple
+    read_keys: tuple[str, ...]
     write_key: str
     split_semicolon: bool = False
 
@@ -77,45 +78,55 @@ class RetagKind:
     One registered bulk-retag kind.
 
     Attributes:
-        key (str): Map key in load_retag_mappings' return and
+        key: Map key in load_retag_mappings' return and
             compute_retag_updates' lookup; also names the companion CSV
             ("{stem}_{key}s.csv").
-        original_col (str): CSV column holding the value as observed.
-        new_col (str): CSV column the reviewer fills in with a replacement.
-        groups (tuple): One or more RetagGroup entries this kind pools
+        original_col: CSV column holding the value as observed.
+        new_col: CSV column the reviewer fills in with a replacement.
+        groups: One or more RetagGroup entries this kind pools
             values from and remaps. Most kinds have exactly one; a kind
             that pools more than one Vorbis tag into one distinct-value
             list (e.g. popular's Artist, pooling ARTIST and ALBUMARTIST)
             has more than one.
-        normalize (callable | None): Optional post-remap normalization
+        normalize: Optional post-remap normalization
             applied to the whole field before it is compared/written
             (classical's Soloist kind uses normalize_soloists_field).
     """
     key: str
     original_col: str
     new_col: str
-    groups: tuple
-    normalize: object = None
+    groups: tuple[RetagGroup, ...]
+    normalize: Optional[Callable[[str], str]] = None
 
 ################################################################################
 ### Distinct-value collection and export
 ################################################################################
 
-def empty_unique_sets(kinds):
-    """Return {kind.key: set()} for every registered kind."""
+def empty_unique_sets(kinds: Iterable[RetagKind]) -> dict[str, set[str]]:
+    """
+    Start an empty unique-value set for every registered kind.
+
+    Args:
+        kinds: Registered RetagKind instances.
+
+    Returns:
+        {kind.key: set()} for every kind.
+    """
     return {kind.key: set() for kind in kinds}
 
 
-def add_track_to_uniques(track_record, uniques, kinds):
+def add_track_to_uniques(
+    track_record: dict[str, Any], uniques: dict[str, set[str]], kinds: Iterable[RetagKind]
+) -> None:
     """
     Fold one already-collected track's tag values into the running
     per-kind unique-value sets.
 
     Args:
-        track_record (dict): One track's tag values, keyed by each
-            group's record_key (e.g. {'album': ..., 'soloists': ...}).
-        uniques (dict): kind.key -> set(), as returned by empty_unique_sets.
-        kinds (iterable): Registered RetagKind instances.
+        track_record: One track's tag values, keyed by each group's
+            record_key (e.g. {'album': ..., 'soloists': ...}).
+        uniques: kind.key -> set(), as returned by empty_unique_sets.
+        kinds: Registered RetagKind instances.
     """
     for kind in kinds:
         bucket = uniques[kind.key]
@@ -132,7 +143,9 @@ def add_track_to_uniques(track_record, uniques, kinds):
                 bucket.add(value)
 
 
-def write_unique_tag_lists(uniques, output_file, kinds):
+def write_unique_tag_lists(
+    uniques: dict[str, set[str]], output_file: str, kinds: Iterable[RetagKind]
+) -> None:
     """
     Write sorted unique tag values as companion CSV files next to the
     main report.
@@ -140,6 +153,11 @@ def write_unique_tag_lists(uniques, output_file, kinds):
     For output_file "plan.csv" and a kind with key "soloist", writes
     "plan_soloists.csv" with header original_col,new_col (new_col left
     blank for review).
+
+    Args:
+        uniques: kind.key -> set of distinct values.
+        output_file: Path of the main report the companions sit next to.
+        kinds: Registered RetagKind instances.
     """
     base, _ = os.path.splitext(output_file)
     for kind in kinds:
@@ -156,19 +174,21 @@ def write_unique_tag_lists(uniques, output_file, kinds):
 ### --file-list kind detection and mapping load
 ################################################################################
 
-def detect_file_list_kind(file_list_path, kinds, rename_required_cols):
+def detect_file_list_kind(
+    file_list_path: str, kinds: Iterable[RetagKind], rename_required_cols: Iterable[str]
+) -> str:
     """
     Detect whether a --file-list CSV is a rename plan or a retag map.
 
     Args:
-        file_list_path (str): Path to the CSV to inspect.
-        kinds (iterable): Registered RetagKind instances.
-        rename_required_cols (iterable): Column names that must all be
-            present for the CSV to count as a rename plan (e.g.
+        file_list_path: Path to the CSV to inspect.
+        kinds: Registered RetagKind instances.
+        rename_required_cols: Column names that must all be present for
+            the CSV to count as a rename plan (e.g.
             {'path', 'type', 'status'}).
 
     Returns:
-        str: 'rename' or 'retag'.
+        'rename' or 'retag'.
 
     Raises:
         ValueError: If the CSV matches neither shape.
@@ -192,16 +212,22 @@ def detect_file_list_kind(file_list_path, kinds, rename_required_cols):
     )
 
 
-def load_retag_mappings(file_list_path, kinds):
+def load_retag_mappings(
+    file_list_path: str, kinds: Iterable[RetagKind]
+) -> dict[str, dict[str, str]]:
     """
     Load original -> new maps from a retag CSV.
 
     Only rows with a non-empty new_* value that differs from original_*
     are included.
 
+    Args:
+        file_list_path: Path to the retag CSV.
+        kinds: Registered RetagKind instances.
+
     Returns:
-        dict: kind.key -> {original: new}, for each kind present with at
-            least one real mapping.
+        kind.key -> {original: new}, for each kind present with at least
+        one real mapping.
     """
     mappings = {}
     with open(file_list_path, 'r', encoding='utf-8-sig') as csvfile:
@@ -227,8 +253,17 @@ def load_retag_mappings(file_list_path, kinds):
 ### Apply
 ################################################################################
 
-def _remap_joined(value, value_map):
-    """Split value on ';', replace tokens present in value_map, rejoin with '; '."""
+def _remap_joined(value: str, value_map: dict[str, str]) -> str:
+    """
+    Split value on ';', replace tokens present in value_map, rejoin with '; '.
+
+    Args:
+        value: A ';'-joined tag value.
+        value_map: original token -> replacement token.
+
+    Returns:
+        The remapped, '; '-joined value.
+    """
     parts = []
     for part in value.split(';'):
         part = part.strip()
@@ -238,18 +273,20 @@ def _remap_joined(value, value_map):
     return '; '.join(parts)
 
 
-def compute_retag_updates(audio, mappings, kinds):
+def compute_retag_updates(
+    audio: AudioFile, mappings: dict[str, dict[str, str]], kinds: Iterable[RetagKind]
+) -> dict[str, str]:
     """
-    Compute FLAC tag updates for one open file from loaded retag mappings.
+    Compute tag updates for one open file from loaded retag mappings.
 
     Args:
-        audio (FLAC): An already-open mutagen FLAC handle.
-        mappings (dict): kind.key -> {original: new}, as returned by
+        audio: An already-open FLAC or MP3 handle.
+        mappings: kind.key -> {original: new}, as returned by
             load_retag_mappings.
-        kinds (iterable): Registered RetagKind instances.
+        kinds: Registered RetagKind instances.
 
     Returns:
-        dict: canonical write key -> new value (only fields that changed).
+        canonical write key -> new value (only fields that changed).
     """
     updates = {}
     for kind in kinds:
@@ -274,14 +311,28 @@ def compute_retag_updates(audio, mappings, kinds):
     return updates
 
 
-def apply_retag_mappings(root_dir, mappings, kinds):
+def apply_retag_mappings(
+    root_dir: str,
+    mappings: dict[str, dict[str, str]],
+    kinds: Iterable[RetagKind],
+    audio_extension: str,
+) -> tuple[list[str], set[str]]:
     """
-    Walk FLACs under root_dir and apply retag mappings in place.
+    Walk the audio files under root_dir and apply retag mappings in place.
 
     Discovers files first (progress bar), then retags with a known-total bar.
 
+    Args:
+        root_dir: Folder to search for audio files.
+        mappings: kind.key -> {original: new}, as returned by
+            load_retag_mappings.
+        kinds: Registered RetagKind instances.
+        audio_extension: The library's audio extension ('.flac' or
+            '.mp3', from LibraryFormat.audio_extension); only files with
+            it are retagged.
+
     Returns:
-        tuple: (errors, touched_albums) -- error messages (empty on full
+        (errors, touched_albums) -- error messages (empty on full
         success), and the set of album folder paths containing at least
         one file that was actually updated.
     """
@@ -290,16 +341,16 @@ def apply_retag_mappings(root_dir, mappings, kinds):
     if not mappings:
         return errors, touched_albums
 
-    flac_paths = find_flac_files(root_dir)
+    audio_paths = find_audio_files(root_dir, audio_extension)
     updated = 0
-    for index, path in enumerate(tqdm(flac_paths, desc="Retagging files", unit="file"), start=1):
+    for index, path in enumerate(tqdm(audio_paths, desc="Retagging files", unit="file"), start=1):
         # The milestone check lives in `finally` so it still runs on every
         # iteration even though most take an early `continue` below (no
         # update needed) -- a check placed after the continues would only
         # ever see the rare "updated" case, not overall progress.
         try:
             try:
-                audio = FLAC(path)
+                audio = open_audio(path)
             except Exception as e:
                 errors.append(f"{path}: failed to open ({e})")
                 continue
@@ -316,6 +367,7 @@ def apply_retag_mappings(root_dir, mappings, kinds):
                 errors.append(f"{path}: failed to save ({e})")
         finally:
             if index % TRACK_MILESTONE_INTERVAL == 0:
-                logger.info(f"Retagged {index} of {len(flac_paths)} files so far ({updated} updated)...")
-    logger.info(f"Retagged {updated} of {len(flac_paths)} FLAC files.")
+                logger.info(f"Retagged {index} of {len(audio_paths)} files so far ({updated} updated)...")
+    label = audio_extension.lstrip('.').upper()
+    logger.info(f"Retagged {updated} of {len(audio_paths)} {label} files.")
     return errors, touched_albums

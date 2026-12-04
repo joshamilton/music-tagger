@@ -14,7 +14,8 @@ import unicodedata
 import pytest
 
 from src.utils import (
-    album_folder_for_file, earliest_year, filenames_match,
+    MAX_TRACK_NAME_BYTES, album_folder_for_file, build_safe_filename, earliest_year, filenames_match,
+    shortened_track_file_name,
     get_all_tag_values, get_audio_md5, get_repo_root, get_tag,
     has_untrimmed_whitespace, is_missing_checksum, load_album_list, load_file_list,
     map_albums, normalize_nfc, parse_disc_number, parse_track_number, rename_case_only,
@@ -77,6 +78,57 @@ def test_normalize_nfc_passes_through_non_string():
     assert normalize_nfc(None) is None
 
 ################################################################################
+### build_safe_filename
+################################################################################
+
+def test_build_safe_filename_keeps_a_short_title():
+    assert build_safe_filename("01", "So What") == "01 - So What.flac"
+    assert build_safe_filename("01", "So What", ".mp3") == "01 - So What.mp3"
+
+
+def test_build_safe_filename_replaces_forbidden_characters():
+    assert build_safe_filename("01", 'A/B: C?') == "01 - A_B_ C_.flac"
+
+
+def test_build_safe_filename_limit_is_200_bytes_without_the_extension():
+    name = build_safe_filename("01", "x" * 500)
+    stem = name[:-len(".flac")]
+    assert MAX_TRACK_NAME_BYTES == 200
+    assert len(stem.encode("utf-8")) == 200
+    assert name.endswith(".flac")
+
+
+def test_build_safe_filename_gives_flac_and_mp3_the_same_name_apart_from_the_extension():
+    title = "Medley_ " + "Song (From 'A Show') _ " * 30
+    flac = build_safe_filename("04", title, ".flac")
+    mp3 = build_safe_filename("04", title, ".mp3")
+    assert flac[:-len(".flac")] == mp3[:-len(".mp3")]
+    assert len(mp3.encode("utf-8")) <= 205
+
+
+def test_build_safe_filename_leaves_a_title_that_fits_exactly_unchanged():
+    title = "y" * (MAX_TRACK_NAME_BYTES - len("01 - "))
+    assert build_safe_filename("01", title) == f"01 - {title}.flac"
+    assert build_safe_filename("01", title + "z") == f"01 - {title}.flac"
+
+
+def test_build_safe_filename_does_not_split_a_multibyte_character():
+    name = build_safe_filename("01", "\u00e9" * 300)  # two bytes each
+    stem = name[:-len(".flac")]
+    assert len(stem.encode("utf-8")) <= 200
+    assert set(stem[len("01 - "):]) == {"\u00e9"}
+
+
+def test_build_safe_filename_removes_white_space_left_at_the_cut():
+    title = "a" * (MAX_TRACK_NAME_BYTES - len("01 - ") - 1) + " tail of the title"
+    assert build_safe_filename("01", title) == f"01 - {'a' * (MAX_TRACK_NAME_BYTES - len('01 - ') - 1)}.flac"
+
+
+def test_build_safe_filename_max_bytes_can_be_changed():
+    assert build_safe_filename("01", "abcdefghij", max_bytes=10) == "01 - abcde.flac"
+
+
+################################################################################
 ### get_tag / get_all_tag_values
 ################################################################################
 
@@ -127,19 +179,25 @@ def test_has_untrimmed_whitespace():
     assert has_untrimmed_whitespace('') is False
     assert has_untrimmed_whitespace(None) is False
 
-def test_has_untrimmed_whitespace_no_exception_for_a_boundary_ellipsis():
-    # the rule is plain "no leading/trailing whitespace" -- a space against
-    # a leading or trailing ellipsis is a defect like any other
+def test_has_untrimmed_whitespace_allows_one_trailing_space_after_an_ellipsis():
+    # the library convention puts a space on each side of an ellipsis, so a
+    # name that ends in '...' keeps one trailing space
+    assert has_untrimmed_whitespace('For My Pain ... ') is False
+    assert has_untrimmed_whitespace('Bringing Down the Light ... ') is False
+    # a leading space is still a defect, and so is more than one trailing space
     assert has_untrimmed_whitespace(' ...And You Will Know Us by the Trail of Dead') is True
-    assert has_untrimmed_whitespace('Bringing Down the Light ... ') is True
-    # an ellipsis with no surrounding whitespace at the edge is fine
+    assert has_untrimmed_whitespace('For My Pain ...  ') is True
+    # an ellipsis with no trailing space is fine, and a space after other text is a defect
     assert has_untrimmed_whitespace('...And You Will Know Us') is False
     assert has_untrimmed_whitespace('Bringing Down the Light...') is False
+    assert has_untrimmed_whitespace('Davis, Miles ') is True
 
 def test_strip_whitespace_defect_trims_leading_and_trailing_whitespace():
     assert strip_whitespace_defect('  Sound...Star  ') == 'Sound...Star'
     assert strip_whitespace_defect(' ...And You Will Know Us') == '...And You Will Know Us'
-    assert strip_whitespace_defect('Bringing Down the Light... ') == 'Bringing Down the Light...'
+    assert strip_whitespace_defect('Bringing Down the Light... ') == 'Bringing Down the Light... '  # one space after an ellipsis is kept
+    assert strip_whitespace_defect('For My Pain ...   ') == 'For My Pain ... '
+    assert strip_whitespace_defect('For My Pain ...') == 'For My Pain ...'  # never adds a space
     assert strip_whitespace_defect('AC/DC') == 'AC/DC'  # internal characters untouched
     assert strip_whitespace_defect('  Davis, Miles  ') == 'Davis, Miles'
     assert strip_whitespace_defect('Davis, Miles') == 'Davis, Miles'  # already clean: unchanged
@@ -393,7 +451,7 @@ def test_find_album_folders_deduplicates_repeated_walk_entries(tmp_path, mocker)
 
     mocker.patch('src.utils.walk_with_progress', side_effect=fake_walk)
 
-    assert find_album_folders(str(tmp_path)) == [str(album)]
+    assert find_album_folders(str(tmp_path), '.flac') == [str(album)]
 
 
 def test_find_album_folders_quiet_finds_the_same_albums_with_no_progress_bar(tmp_path, mocker):
@@ -402,7 +460,7 @@ def test_find_album_folders_quiet_finds_the_same_albums_with_no_progress_bar(tmp
     (album / "01.flac").write_text("dummy")
     walk_spy = mocker.patch('src.utils.walk_with_progress')
 
-    assert find_album_folders_quiet(str(tmp_path)) == [str(album)]
+    assert find_album_folders_quiet(str(tmp_path), '.flac') == [str(album)]
     walk_spy.assert_not_called()
 
 
@@ -414,14 +472,14 @@ def test_find_album_folders_does_not_descend_into_synology_eadir(tmp_path):
     eadir.mkdir()
     (eadir / "01.flac@SynoResource").write_text("dummy")
 
-    assert find_album_folders(str(tmp_path)) == [str(album)]
-    assert find_album_folders_quiet(str(tmp_path)) == [str(album)]
+    assert find_album_folders(str(tmp_path), '.flac') == [str(album)]
+    assert find_album_folders_quiet(str(tmp_path), '.flac') == [str(album)]
 
 
 def test_is_album_folder_with_listing_does_no_io_for_a_plain_album(tmp_path, mocker):
     listdir_spy = mocker.spy(os, 'listdir')
-    assert is_album_folder(str(tmp_path / "X"), ["01.flac", "02.flac"], []) is True
-    assert is_album_folder(str(tmp_path / "X"), ["cover.jpg"], []) is False
+    assert is_album_folder(str(tmp_path / "X"), '.flac', ["01.flac", "02.flac"], []) is True
+    assert is_album_folder(str(tmp_path / "X"), '.flac', ["cover.jpg"], []) is False
     listdir_spy.assert_not_called()
 
 
@@ -430,8 +488,27 @@ def test_is_album_folder_with_listing_checks_disc_children_only_when_disc_like(t
     disc = album / "Disc 1"
     disc.mkdir(parents=True)
     (disc / "01.flac").write_text("dummy")
-    assert is_album_folder(str(album), [], ["Disc 1"]) is True
-    assert is_album_folder(str(album), [], ["Artwork"]) is False
+    assert is_album_folder(str(album), '.flac', [], ["Disc 1"]) is True
+    assert is_album_folder(str(album), '.flac', [], ["Artwork"]) is False
+
+
+def test_find_album_folders_finds_mp3_albums_only_for_lossy(tmp_path):
+    flat = tmp_path / "Artist" / "[2001] Flat"
+    flat.mkdir(parents=True)
+    (flat / "01.mp3").write_text("dummy")
+    (flat / "02.MP3").write_text("dummy")
+    boxed = tmp_path / "Artist" / "[2002] Box"
+    (boxed / "Disc 1").mkdir(parents=True)
+    (boxed / "Disc 1" / "01.mp3").write_text("dummy")
+
+    assert find_album_folders(str(tmp_path), '.mp3') == [str(flat), str(boxed)]
+    assert find_album_folders_quiet(str(tmp_path), '.mp3') == [str(flat), str(boxed)]
+    # The flat MP3 album is not a FLAC album. A disc folder with any kind of
+    # audio still marks its parent as an album; the walk then finds no FLAC
+    # files there.
+    assert find_album_folders(str(tmp_path), '.flac') == [str(boxed)]
+    assert is_album_folder(str(flat), '.mp3') is True
+    assert is_album_folder(str(flat), '.flac') is False
 
 ################################################################################
 ### map_albums / album-list cache
@@ -512,11 +589,42 @@ def test_run_in_pool_milestone_logging(caplog):
     milestones = [m for m in caplog.messages if "of 25 done" in m]
     assert milestones == ["Work: 10 of 25 done...", "Work: 20 of 25 done..."]
 
+@pytest.mark.parametrize('jobs', [1, 8])
+def test_run_in_pool_on_result_sees_every_result_in_the_calling_thread(jobs):
+    import threading
+    items = list(range(40))
+    seen = []
+    threads = set()
+
+    def on_result(result):
+        seen.append(result)
+        threads.add(threading.get_ident())
+
+    results = run_in_pool(items, lambda n: n * 2, jobs=jobs, on_result=on_result)
+    assert sorted(seen) == sorted(results) == [n * 2 for n in items]
+    assert threads == {threading.get_ident()}
+
+
+def test_find_audio_files_matches_one_extension_in_any_case(tmp_path):
+    from src.utils import find_audio_files
+    (tmp_path / "Album" / "@eaDir").mkdir(parents=True)
+    for name in ("01 - A.mp3", "02 - B.MP3", "03 - C.flac", "cover.jpg"):
+        (tmp_path / "Album" / name).write_text("x")
+    (tmp_path / "Album" / "@eaDir" / "01 - A.mp3").write_text("x")
+    assert find_audio_files(str(tmp_path), '.mp3') == [
+        str(tmp_path / "Album" / "01 - A.mp3"), str(tmp_path / "Album" / "02 - B.MP3"),
+    ]
+    assert find_audio_files(str(tmp_path), '.flac') == [str(tmp_path / "Album" / "03 - C.flac")]
+
 ################################################################################
 ### scan_album_tree
 ################################################################################
 
-from src.utils import scan_album_tree
+from src.schema import get_library_format
+from src.utils import album_subfolder_keepmap, scan_album_tree
+
+LOSSLESS = get_library_format('lossless')
+LOSSY = get_library_format('lossy')
 
 
 def test_scan_album_tree_single_disc(tmp_path):
@@ -530,7 +638,7 @@ def test_scan_album_tree_single_disc(tmp_path):
     art.mkdir()
     (art / "front.jpg").write_text("x")
 
-    flac_files, subfolders, cue_log_by_dir = scan_album_tree(str(album))
+    flac_files, subfolders, cue_log_by_dir = scan_album_tree(str(album), LOSSLESS)
 
     assert [name for _d, name in flac_files] == ["01 - A.flac", "02 - B.flac"]
     assert subfolders == {"Artwork": False}          # no keep-list file inside
@@ -550,7 +658,7 @@ def test_scan_album_tree_multi_disc_and_keep_subfolder(tmp_path):
     bonus.mkdir()
     (bonus / "extra.flac").write_text("x")
 
-    flac_files, subfolders, cue_log_by_dir = scan_album_tree(str(album))
+    flac_files, subfolders, cue_log_by_dir = scan_album_tree(str(album), LOSSLESS)
 
     assert {name for _d, name in flac_files} == {"01 - A.flac", "01 - B.flac", "extra.flac"}
     assert subfolders == {"Disc 1": True, "Disc 2": True, "Bonus": True}
@@ -569,7 +677,98 @@ def test_scan_album_tree_ignores_synology_eadir(tmp_path):
     eadir.mkdir()
     (eadir / "01 - A.flac@SynoResource").write_text("x")
 
-    flac_files, subfolders, _cue_log_by_dir = scan_album_tree(str(album))
+    flac_files, subfolders, _cue_log_by_dir = scan_album_tree(str(album), LOSSLESS)
 
     assert [name for _d, name in flac_files] == ["01 - A.flac"]
     assert "@eaDir" not in subfolders
+
+
+def test_scan_album_tree_lossy_uses_the_lossy_allow_list(tmp_path):
+    album = tmp_path / "Album"
+    album.mkdir()
+    (album / "01 - A.mp3").write_text("x")
+    (album / "02 - B.mp3").write_text("x")
+    (album / "stray.flac").write_text("x")
+    (album / "rip.cue").write_text("x")
+    (album / "rip.log").write_text("x")
+    for name, file_name in (
+        ("Bonus", "extra.mp3"), ("Booklet", "scan.pdf"), ("Leftover FLAC", "01.flac"),
+        ("Rip", "rip.cue"), ("Notes", "README.txt"),
+    ):
+        (album / name).mkdir()
+        (album / name / file_name).write_text("x")
+
+    audio_files, subfolders, cue_log_by_dir = scan_album_tree(str(album), LOSSY)
+
+    assert [name for _d, name in audio_files if _d == str(album)] == ["01 - A.mp3", "02 - B.mp3"]
+    # Only an allowed extension (.mp3, .pdf) keeps a subfolder; a .flac or
+    # .cue is not allowed in lossy, and an allowed name such as README.txt
+    # does not count.
+    assert subfolders == {
+        "Bonus": True, "Booklet": True, "Leftover FLAC": False, "Rip": False, "Notes": False,
+    }
+    # CUE and LOG files are not allowed in lossy, so none are listed.
+    assert cue_log_by_dir == {str(album): ([], [])}
+    assert album_subfolder_keepmap(str(album), LOSSY) == subfolders
+
+
+def test_album_subfolder_keepmap_lossless_keeps_flac_cue_log_pdf_only(tmp_path):
+    album = tmp_path / "Album"
+    for name, file_name in (
+        ("Bonus", "extra.flac"), ("Rip", "rip.log"), ("MP3s", "01.mp3"), ("Art", "front.jpg"),
+    ):
+        (album / name).mkdir(parents=True)
+        (album / name / file_name).write_text("x")
+    (album / "Disc 1").mkdir()
+
+    # An empty disc folder holds nothing to keep.
+    assert album_subfolder_keepmap(str(album), LOSSLESS) == {
+        "Art": False, "Bonus": True, "Disc 1": False, "MP3s": False, "Rip": True,
+    }
+
+
+def test_disc_folders_read_true_only_for_audio_or_a_pdf_not_for_cue_and_log(tmp_path):
+    album = tmp_path / "Album"
+    for name, files in (
+        ("Disc 1", ["01 - A.flac", "rip.cue"]),     # audio
+        ("Disc 2", ["rip.cue", "rip.log"]),         # only cue and log
+        ("Disc 3", []),                             # empty
+        ("Disc 4", ["scans.pdf"]),                  # a pdf
+    ):
+        (album / name).mkdir(parents=True)
+        for file_name in files:
+            (album / name / file_name).write_text("x")
+
+    expected = {"Disc 1": True, "Disc 2": False, "Disc 3": False, "Disc 4": True}
+    assert scan_album_tree(str(album), LOSSLESS)[1] == expected
+    assert album_subfolder_keepmap(str(album), LOSSLESS) == expected
+
+def test_setup_logging_starts_the_log_file_fresh(tmp_path):
+    log_file = tmp_path / "run.log"
+    log_file.write_text("a line from an earlier run\n")
+
+    setup_logging('INFO', str(log_file))
+    logging.getLogger('test_setup_logging_module').info("this run")
+    for handler in logging.root.handlers:
+        handler.flush()
+
+    contents = log_file.read_text()
+    assert "a line from an earlier run" not in contents
+    assert "this run" in contents
+
+
+def test_shortened_track_file_name_cuts_the_name_to_the_limit():
+    old_name = "01 - " + "x" * 400 + ".mp3"
+    new_name = shortened_track_file_name(old_name, "x" * 400)
+    assert new_name == build_safe_filename("01", "x" * 400, ".mp3")
+    assert len(new_name[:-len(".mp3")].encode()) == 200
+
+
+def test_shortened_track_file_name_is_none_for_a_title_that_fits_or_a_name_already_cut():
+    assert shortened_track_file_name("01 - So What.flac", "So What") is None
+    cut_name = build_safe_filename("01", "x" * 400)
+    assert shortened_track_file_name(cut_name, "x" * 400) is None
+
+
+def test_shortened_track_file_name_is_none_without_a_leading_number():
+    assert shortened_track_file_name("So What.flac", "x" * 400) is None

@@ -1,9 +1,12 @@
 # library-schema.yml
 # Copyright (c) 2026, Joshua J Hamilton
 #
-# Per-library tag and field schema. This is the single source of truth for
-# the field lists used by:
+# Per-library tag and field schema, and the files each copy of a library may
+# hold. This is the single source of truth for the lists used by:
 #   - cleanup:  allowed_tags is the keep-list; any FLAC tag not in it is stripped
+#   - cleanup, standardize, and the Lossy migration script: library_formats
+#               says which files an album folder may keep; anything else is
+#               deleted
 #   - read:     allowed_tags is also the column set of the read-mode spreadsheet
 #   - catalog:  catalog_fields are the columns of the SQLite/XLSX catalog;
 #               unique_tabs are the extra XLSX summary tabs
@@ -38,8 +41,29 @@
 # groupings (popular only): allowed Grouping folder names (the optional
 # folder directly under Artist, e.g. Studio/Live/Compilation/Box Set). Used
 # by `standardize --library-type popular --check groupings`.
+#
+# library_formats (top level): each copy of a library, chosen with
+# --library-format, and the files its album folders may hold:
+#   - audio_extension: the extension of the copy's audio files
+#   - allowed_extensions: extensions an album folder may hold, matched in
+#     any case; must include audio_extension
+#   - allowed_filenames: exact file names an album folder may also hold
+# Each library type then lists the copies it has (its own library_formats
+# list). A type with one copy uses it by default; a type with more than one
+# needs --library-format on every command that takes the flag.
+
+library_formats:
+  lossless:
+    audio_extension: .flac
+    allowed_extensions: [.flac, .cue, .log, .pdf]
+    allowed_filenames: [README.txt, "Setlist Info.txt"]
+  lossy:
+    audio_extension: .mp3
+    allowed_extensions: [.mp3, .pdf]
+    allowed_filenames: [README.txt, "Setlist Info.txt"]
 
 classical:
+  library_formats: [lossless]
   allowed_tags:
     - Composer
     - Album
@@ -99,6 +123,7 @@ classical:
       - Movement
 
 popular:
+  library_formats: [lossless, lossy]
   allowed_tags:
     - ARTIST
     - ALBUM
@@ -167,6 +192,7 @@ popular:
       - Ragtime
       - Smooth Jazz
       - Soul Jazz
+      - Spiritual Jazz
       - Swing
       - Swing Revival
       - Third Stream
@@ -175,20 +201,25 @@ popular:
       - Black Metal
       - Death Metal
       - Doom Metal
+      - Folk Metal
       - Gothic Metal
       - Heavy Metal
       - Industrial Metal
       - Melodic Death Metal
       - Metalcore
       - Neoclassical Metal
+      - Neue Deutsche Härte
+      - Nu Metal
       - Pirate Metal
       - Post-Metal
       - Power Metal
       - Progressive Folk
       - Progressive Metal
+      - Rap Metal
       - Symphonic Metal
       - Symphonic Power Metal
       - Thrash Metal
+      - Viking Metal
     Popular:
       - Comedy
       - Folk Pop
@@ -206,6 +237,7 @@ popular:
       - Experimental Rock
       - Folk Rock
       - Gothic Rock
+      - Grunge
       - Gulf and Western
       - Hard Rock
       - Heartland Rock
@@ -218,13 +250,17 @@ popular:
       - New Wave
       - Pop Rock
       - Pop-Punk
+      - Post-Grunge
+      - Post-Punk
       - Post-Rock
       - Progressive Rock
       - Psychedelic Rock
       - Punk Rock
       - Rock
       - Rockabilly
+      - Rock and Roll
       - Rock in Opposition
+      - Soft Rock
       - Southern Rock
     World Music:
       - Calypso
@@ -240,6 +276,8 @@ popular:
       - Mongolian Folk
       - Nordic Folk
       - Reggae
+      - Ska
+      - Ska Punk
       - World Music
   # Values that TitleCase must leave untouched, per tag. Reviewed by hand
   # after `standardize --mode live` over-corrected real names (e.g. ABBA ->
@@ -256,7 +294,9 @@ popular:
       - "Guns 'n' Roses"
       - HAIM
       - IQ
+      - UK
       - fun.
+      - moe
   catalog_fields:
     - {name: Artist, keys: [ARTIST], multivalue: true}
     - {name: Album Artist, keys: [ALBUMARTIST, "ALBUM ARTIST"]}

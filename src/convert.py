@@ -6,36 +6,59 @@
 ### The script features an "overwrite" option to replace the original files.
 ### The script can be run in dry-run mode to generate reports of files to be 
 ### converted and other FLAC files with different bit depths or sample rates.
+### Reports go to --output-dir under fixed names that start with "convert":
+### convert.csv (dry run), convert_failures.csv, convert_errors.csv, and
+### convert_warnings.csv. --output-dir defaults to the library root found
+### from --dir, or, with only --file-list, the folder the file list is in.
+### Each report is written on every run that produces it, even when it has
+### no rows, so a report left by an earlier run is never mistaken for this
+### run's: convert_failures.csv on every --dir scan, convert_errors.csv and
+### convert_warnings.csv on every run that converts.
 ################################################################################
 
 ################################################################################
 ### Import packages
 ################################################################################
 
+import argparse
 import csv
 import logging
 import os
 import subprocess
+from typing import Optional
+
 from mutagen.flac import FLAC
 from tqdm import tqdm
 
+from popular import find_library_root
+from schema import get_schema
 from utils import TRACK_MILESTONE_INTERVAL, find_flac_files
 
 logger = logging.getLogger(__name__)
 
 ################################################################################
+### Constants
+################################################################################
+
+# Report names, written to --output-dir.
+CONVERT_REPORT = 'convert.csv'
+FAILURE_REPORT = 'convert_failures.csv'
+ERROR_REPORT = 'convert_errors.csv'
+WARNING_REPORT = 'convert_warnings.csv'
+
+################################################################################
 ### Define functions
 ################################################################################
 
-def read_file_list(file_list_path):
+def read_file_list(file_list_path: str) -> list[tuple[str, int, int]]:
     """
     Read a list of file paths, bit depths, and sample rates from a CSV file.
 
     Args:
-        file_list_path (str): Path to the CSV file.
+        file_list_path: Path to the CSV file.
 
     Returns:
-        list: List of tuples (file_path, bit_depth, sample_rate).
+        List of tuples (file_path, bit_depth, sample_rate).
     """
     files_to_convert = []
     try:
@@ -50,15 +73,15 @@ def read_file_list(file_list_path):
         logger.error(f"Error reading file list: {e}")
     return files_to_convert
 
-def check_flac_metadata(file_path):
+def check_flac_metadata(file_path: str) -> Optional[tuple[int, int]]:
     """
     Check the bit depth and sample rate of a FLAC file.
 
     Args:
-        file_path (str): Path to the FLAC file.
+        file_path: Path to the FLAC file.
 
     Returns:
-        tuple: (bit_depth, sample_rate)
+        (bit_depth, sample_rate), or None if the file cannot be read.
     """
     try:
         audio = FLAC(file_path)
@@ -68,21 +91,19 @@ def check_flac_metadata(file_path):
     except Exception as e:
         return None
 
-def convert_flac(file_path, output_path):
+def convert_flac(file_path: str, output_path: str) -> tuple[Optional[str], Optional[str]]:
     """
     Convert a FLAC file to 16 bit 44 kHz using SoX.
 
     Args:
-        file_path (str): Path to the input FLAC file.
-        output_path (str): Path to the output FLAC file.
+        file_path: Path to the input FLAC file.
+        output_path: Path to the output FLAC file.
 
     Returns:
-        tuple: (error, warning)
-            error: str if sox failed (non-zero exit, or missing/empty output);
-                   None on success.
-            warning: str of sox's stderr text if sox succeeded but emitted
-                     non-fatal messages (e.g. "dither clipped N samples");
-                     None otherwise.
+        (error, warning). error is a message if sox failed (non-zero exit,
+        or missing/empty output), else None. warning is sox's stderr text
+        if sox succeeded but emitted non-fatal messages (e.g. "dither
+        clipped N samples"), else None.
     """
     command = [
         'sox', file_path,
@@ -105,31 +126,53 @@ def convert_flac(file_path, output_path):
         return None, stderr
     return None, None
 
-def get_file_size(file_path):
+def get_file_size(file_path: str) -> int:
     """
     Get the size of a file in bytes.
 
     Args:
-        file_path (str): Path to the file.
+        file_path: Path to the file.
 
     Returns:
-        int: Size of the file in bytes.
+        Size of the file in bytes.
     """
     return os.path.getsize(file_path)
+
+def resolve_output_dir(args: argparse.Namespace) -> str:
+    """
+    The folder convert writes its reports to: --output-dir if given; else
+    the library root found from --dir (for popular, the folder holding the
+    Super-Genre folders; for classical, --dir itself); else, with only
+    --file-list, the folder the file list is in.
+
+    Args:
+        args: Parsed arguments (dir, file_list, and optionally
+            output_dir and library_type).
+
+    Returns:
+        The report folder, as a path.
+    """
+    output_dir = getattr(args, 'output_dir', None)
+    if output_dir:
+        return output_dir
+    if args.dir:
+        return find_library_root(args.dir, get_schema(getattr(args, 'library_type', 'classical')))
+    return os.path.dirname(os.path.abspath(args.file_list))
 
 ################################################################################
 ### Define run function
 ################################################################################
 
-def run(args):
+def run(args: argparse.Namespace) -> None:
     """
     Convert FLAC files to 16 bit 44 kHz using SoX.
 
     Args:
-        args (argparse.Namespace): Parsed arguments with dir, file_list, dry_run, overwrite.
+        args: Parsed arguments with dir, file_list, dry_run, overwrite,
+            and optionally output_dir and library_type.
     """
-    # Determine output directory for reports
-    output_dir = args.dir if args.dir else os.path.dirname(args.file_list)
+    output_dir = resolve_output_dir(args)
+    logger.info(f"Reports go to {output_dir}.")
 
     total_size_to_convert = 0
     if args.file_list:
@@ -143,7 +186,7 @@ def run(args):
         for index, file_path in enumerate(tqdm(flac_files, desc="Checking FLAC metadata"), start=1):
             metadata = check_flac_metadata(file_path)
             if metadata is None:
-                failed_paths.append((file_path, None, None))
+                failed_paths.append(file_path)
                 logger.warning(f"{file_path}: could not read FLAC metadata")
                 continue
             bit_depth, sample_rate = metadata
@@ -153,23 +196,25 @@ def run(args):
             if index % TRACK_MILESTONE_INTERVAL == 0:
                 logger.info(f"Checked {index} of {len(flac_files)} files' metadata...")
 
-        # Write failed paths to a CSV file
+        # Write failed paths to a CSV file, even when there are none, so a
+        # report from an earlier scan is replaced.
+        with open(os.path.join(output_dir, FAILURE_REPORT), 'w', newline='', encoding='utf-8-sig') as csvfile:
+            writer = csv.writer(csvfile)
+            writer.writerow(['file_path'])
+            for file_path in sorted(failed_paths):
+                writer.writerow([file_path])
         if failed_paths:
-            with open(os.path.join(output_dir, 'failure.csv'), 'w', newline='', encoding='utf-8-sig') as csvfile:
-                writer = csv.writer(csvfile)
-                for file_path in sorted(failed_paths):
-                    writer.writerow([file_path])
-                logger.warning(f"Found {len(failed_paths)} files with errors. Corrupt or unreadable files logged to failure.csv.")
+            logger.warning(f"Found {len(failed_paths)} files with errors. Corrupt or unreadable files logged to {FAILURE_REPORT}.")
 
     if args.dry_run:
-        with open(os.path.join(output_dir, "convert.csv"), "w", newline='', encoding='utf-8-sig') as csvfile:
+        with open(os.path.join(output_dir, CONVERT_REPORT), "w", newline='', encoding='utf-8-sig') as csvfile:
             fieldnames = ['file_path', 'bit_depth', 'sample_rate']
             writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
             writer.writeheader()
             for file, bit_depth, sample_rate in sorted(files_to_convert):
                 writer.writerow({'file_path': file, 'bit_depth': bit_depth, 'sample_rate': sample_rate})
 
-        logger.info(f"Dry run complete. List of files saved to convert.csv.")
+        logger.info(f"Dry run complete. List of files saved to {CONVERT_REPORT}.")
         logger.info(f"Files to convert: {len(files_to_convert)}")
         logger.info(f"Total size of files to convert: {total_size_to_convert / (1024 * 1024):.2f} MB")
     else:
@@ -200,25 +245,27 @@ def run(args):
             except Exception as e:
                 errors.append((file, str(e)))
 
+        # Both reports are written even when empty, so a report from an
+        # earlier run is replaced.
+        with open(os.path.join(output_dir, ERROR_REPORT), "w", newline='', encoding='utf-8-sig') as csvfile:
+            fieldnames = ['file_path', 'error']
+            writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+            writer.writeheader()
+            for file, error in errors:
+                writer.writerow({'file_path': file, 'error': error})
         if errors:
-            with open(os.path.join(output_dir, "errors.csv"), "w", newline='', encoding='utf-8-sig') as csvfile:
-                fieldnames = ['file_path', 'error']
-                writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-                writer.writeheader()
-                for file, error in errors:
-                    writer.writerow({'file_path': file, 'error': error})
-            logger.warning(f"Conversion complete with errors. Errors logged to errors.csv.")
+            logger.warning(f"Conversion complete with errors. Errors logged to {ERROR_REPORT}.")
         else:
             logger.info(f"Conversion complete. All files processed successfully.")
 
+        with open(os.path.join(output_dir, WARNING_REPORT), "w", newline='', encoding='utf-8-sig') as csvfile:
+            fieldnames = ['file_path', 'warning']
+            writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+            writer.writeheader()
+            for file, warning in warnings:
+                writer.writerow({'file_path': file, 'warning': warning})
         if warnings:
-            with open(os.path.join(output_dir, "warnings.csv"), "w", newline='', encoding='utf-8-sig') as csvfile:
-                fieldnames = ['file_path', 'warning']
-                writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-                writer.writeheader()
-                for file, warning in warnings:
-                    writer.writerow({'file_path': file, 'warning': warning})
-            logger.warning(f"{len(warnings)} file(s) emitted sox warnings (still converted). Logged to warnings.csv.")
+            logger.warning(f"{len(warnings)} file(s) emitted sox warnings (still converted). Logged to {WARNING_REPORT}.")
 
         logger.info(f"Files successfully converted: {len(files_to_convert) - len(errors)}")
         logger.info(f"Files with errors: {len(errors)}")

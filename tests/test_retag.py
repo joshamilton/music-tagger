@@ -13,6 +13,7 @@
 
 import csv
 
+import mutagen.id3
 import pytest
 
 from src.retag import (
@@ -274,10 +275,10 @@ def test_apply_retag_mappings_reports_touched_albums_only(tmp_path, mocker):
         str(touched_track): _FakeAudio({'Album': ['Old Album']}),
         str(untouched_track): _FakeAudio({'Album': ['Other Album']}),
     }
-    mocker.patch('src.retag.FLAC', side_effect=lambda path: audios[path])
+    mocker.patch('src.retag.open_audio', side_effect=lambda path: audios[path])
 
     errors, touched_albums = apply_retag_mappings(
-        str(root), {'album': {'Old Album': 'New Album'}}, KINDS,
+        str(root), {'album': {'Old Album': 'New Album'}}, KINDS, '.flac',
     )
 
     assert errors == []
@@ -291,9 +292,9 @@ def test_apply_retag_mappings_reports_touched_albums_only(tmp_path, mocker):
 def test_apply_retag_mappings_no_mappings_is_noop(tmp_path, mocker):
     root = tmp_path / "lib"
     root.mkdir()
-    flac_mock = mocker.patch('src.retag.FLAC')
+    flac_mock = mocker.patch('src.retag.open_audio')
 
-    errors, touched_albums = apply_retag_mappings(str(root), {}, KINDS)
+    errors, touched_albums = apply_retag_mappings(str(root), {}, KINDS, '.flac')
 
     assert errors == []
     assert touched_albums == set()
@@ -316,13 +317,37 @@ def test_apply_retag_mappings_records_open_failure_and_continues(tmp_path, mocke
             raise OSError("corrupt file")
         return good_audio
 
-    mocker.patch('src.retag.FLAC', side_effect=fake_flac)
+    mocker.patch('src.retag.open_audio', side_effect=fake_flac)
 
     errors, touched_albums = apply_retag_mappings(
-        str(root), {'album': {'Old Album': 'New Album'}}, KINDS,
+        str(root), {'album': {'Old Album': 'New Album'}}, KINDS, '.flac',
     )
 
     assert len(errors) == 1
     assert "failed to open" in errors[0]
     assert touched_albums == {str(album)}
     assert good_audio.tags['Album'] == ['New Album']
+
+
+def test_apply_retag_mappings_retags_mp3s_and_skips_other_formats(tmp_path):
+    from tests.conftest import POPULAR_FRAMES, make_mp3
+
+    root = tmp_path / "lib"
+    album = root / "Artist" / "Album"
+    mp3 = make_mp3(album / "01 - Track.mp3", {**POPULAR_FRAMES, 'TALB': 'Old Album'})
+    stray = album / "01 - Track.flac"
+    stray.write_text("not opened")
+    kinds = (
+        RetagKind(key='album', original_col='original_album', new_col='new_album',
+                  groups=(RetagGroup('album', ('ALBUM',), 'ALBUM'),)),
+    )
+
+    errors, touched_albums = apply_retag_mappings(
+        str(root), {'album': {'Old Album': 'New Album'}}, kinds, '.mp3',
+    )
+
+    assert errors == []
+    assert touched_albums == {str(album)}
+    tag = mutagen.id3.ID3(mp3)
+    assert str(tag['TALB']) == 'New Album'
+    assert tag.version == (2, 4, 0)

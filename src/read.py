@@ -8,6 +8,8 @@
 ################################################################################
 import re
 import logging
+from typing import Optional
+
 import mutagen
 import mutagen.flac
 import pandas as pd
@@ -23,15 +25,15 @@ logger = logging.getLogger(__name__)
 ### Create dataframe to store tags
 ################################################################################
 
-def get_flac_files(search_dir):
+def get_flac_files(search_dir: str) -> list[str]:
     """
     Get a list of FLAC files in the specified directory.
 
     Args:
-        search_dir (str): Directory to search for FLAC files.
+        search_dir: Directory to search for FLAC files.
 
     Returns:
-        list: List of FLAC file paths.
+        List of FLAC file paths.
 
     Raises:
         ValueError: If no FLAC files are found in the directory.
@@ -45,27 +47,27 @@ def get_flac_files(search_dir):
 # (config/library-schema.yml).
 ALLOWED_TAGS = list(get_schema('classical').allowed_tags)
 
-def create_tags_dataframe(track_path_list):
+def create_tags_dataframe(track_path_list: list[str]) -> pd.DataFrame:
     """
     Create an empty dataframe to store tags for the given tracks.
 
     Args:
-        track_path_list (list): List of track file paths.
+        track_path_list: List of track file paths.
 
     Returns:
-        pd.DataFrame: DataFrame with track paths as index and columns for tags.
+        DataFrame with track paths as index and columns for tags.
     """
     return pd.DataFrame(index=track_path_list, columns=ALLOWED_TAGS)
 
-def get_tracks_create_dataframe(search_dir):
+def get_tracks_create_dataframe(search_dir: str) -> pd.DataFrame:
     """
     Get list of tracks and create an empty dataframe to store tags.
 
     Args:
-        search_dir (str): Directory to search for FLAC files.
+        search_dir: Directory to search for FLAC files.
 
     Returns:
-        pd.DataFrame: DataFrame with track paths as index and columns for tags.
+        DataFrame with track paths as index and columns for tags.
     """
     track_path_list = get_flac_files(search_dir)
     return create_tags_dataframe(track_path_list)
@@ -74,15 +76,15 @@ def get_tracks_create_dataframe(search_dir):
 ### Process track path: get album string, disc number from track path
 ################################################################################
 
-def get_album_string_from_track_path(track_path):
+def get_album_string_from_track_path(track_path: str) -> str:
     """
     Extract album info by walking up the path to find the album folder.
 
     Args:
-        track_path (str): Path to the track file.
+        track_path: Path to the track file.
 
     Returns:
-        album_string (str): Album information extracted from the path.
+        Album information extracted from the path.
     """
     parts = track_path.split('/')
     
@@ -98,15 +100,15 @@ def get_album_string_from_track_path(track_path):
             return folder
     return ''
 
-def get_disc_number_from_track_path(track_path):
+def get_disc_number_from_track_path(track_path: str) -> Optional[str]:
     """
     Extract disc number from album information.
 
     Args:
-        track_path (str): Album information extracted from the path.
+        track_path: Path to the track file.
 
     Returns:
-        disc_number (str): Disc number extracted from the album information.
+        Disc number extracted from the path, or None.
     """
     possible_disc_names = ['Disc', 'Disk', 'CD']
     disc_pattern = r'(' + '|'.join(possible_disc_names) + r')\s?(\d+)'
@@ -122,7 +124,7 @@ def get_disc_number_from_track_path(track_path):
 ### OR extract from file tags
 ################################################################################
 
-def parse_performer_string(orchestra_conductor_string):
+def parse_performer_string(orchestra_conductor_string: str) -> tuple[str, Optional[str]]:
     """
     Extract orchestra and conductor names from a combined string.
 
@@ -134,10 +136,10 @@ def parse_performer_string(orchestra_conductor_string):
     3. "Orchestra" only - Example: "Capella Savaria"
 
     Args:
-        orchestra_conductor_string (str): String containing orchestra and/or conductor names
+        orchestra_conductor_string: String containing orchestra and/or conductor names
 
     Returns:
-        tuple: (orchestra, conductor) where conductor may be None if not present
+        (orchestra, conductor) where conductor may be None if not present
     """
     # If naming convention is Orchestra with Conductor
     if 'with' in orchestra_conductor_string:
@@ -165,19 +167,20 @@ def parse_performer_string(orchestra_conductor_string):
         
     return orchestra, conductor
 
-def parse_fields_from_matching_album_string(match):
-
+def parse_fields_from_matching_album_string(
+    match: re.Match[str],
+) -> tuple[str, str, Optional[str], Optional[str]]:
     """
     Extract album metadata from a regex match object containing album string pattern.
     Expected format: '[YEAR] ALBUM_NAME (PERFORMER_INFO: ORCHESTRA and CONDUCTOR)'
     
     Args:
-        match (re.Match): Regex match object with two groups:
+        match: Regex match object with two groups:
             1. year_recorded
             2. album_string (includes album name and performer info)
-            
+
     Returns:
-        tuple: (album, year_recorded, orchestra, conductor)
+        (album, year_recorded, orchestra, conductor)
     """
 
     # The match object should have two groups: year_recorded and album_string
@@ -194,7 +197,9 @@ def parse_fields_from_matching_album_string(match):
 
     return album, year_recorded, orchestra, conductor
 
-def get_tags_from_file_with_unmatched_album_string(track_path):
+def get_tags_from_file_with_unmatched_album_string(
+    track_path: str,
+) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
     """
     Extract album metadata from FLAC file tags when path pattern doesn't match.
     
@@ -202,11 +207,11 @@ def get_tags_from_file_with_unmatched_album_string(track_path):
     doesn't follow the expected naming convention.
     
     Args:
-        track_path (str): Path to the FLAC audio file
-        
+        track_path: Path to the FLAC audio file
+
     Returns:
-        tuple: (album, year_recorded, orchestra, conductor)
-            
+        (album, year_recorded, orchestra, conductor)
+
     Note:
         Any tag that cannot be read will return None for that field
     """
@@ -239,15 +244,17 @@ def get_tags_from_file_with_unmatched_album_string(track_path):
 # Master function that integrates the above functions: get_album_string_from_track_path, 
 # get_disc_number_from_track_path, parse_fields_from_matching_album_string, 
 # get_tags_from_file_with_unmatched_album_string
-def get_album_fields_from_track_path(track_path):
+def get_album_fields_from_track_path(
+    track_path: str,
+) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
     """
     Extract album information from the track path
 
     Args:
-        track_path (str): Path to the track file.
-    
+        track_path: Path to the track file.
+
     Returns:
-        tuple: (album, year_recorded, orchestra, conductor)
+        (album, year_recorded, orchestra, conductor)
     """
 
     # Process the path to extract album information
@@ -272,15 +279,15 @@ def get_album_fields_from_track_path(track_path):
 ### OR extract from file tags
 ################################################################################
 
-def parse_movement_from_title(work):
+def parse_movement_from_title(work: str) -> tuple[str, Optional[str]]:
     """
     Extract movement from a work title string.
 
     Args:
-        work (str): Work title string to parse
+        work: Work title string to parse
 
     Returns:
-        tuple: (work_without_movement, movement), where movement may be None
+        (work_without_movement, movement), where movement may be None
     """
     work_match = re.search(r'(.+)\s-\s([IVXLCDM]+?\.\s.+)', work)
     if work_match:
@@ -290,15 +297,15 @@ def parse_movement_from_title(work):
         movement = None
     return work, movement
 
-def parse_epithet_from_title(work):
+def parse_epithet_from_title(work: str) -> tuple[str, Optional[str]]:
     """
     Extract epithet from a work title string.
 
     Args:
-        work (str): Work title string to parse
+        work: Work title string to parse
 
     Returns:
-        tuple: (work_without_epithet, epithet), where epithet may be None
+        (work_without_epithet, epithet), where epithet may be None
     """
     epithet_match = re.search(r'(.+),?\s\'(.+)\'(.+)', work)
     if epithet_match:
@@ -312,15 +319,17 @@ def parse_epithet_from_title(work):
         epithet = None
     return work, epithet
 
-def parse_opus_opusnumber_worknumber_from_title(work):
+def parse_opus_opusnumber_worknumber_from_title(
+    work: str,
+) -> tuple[str, Optional[str], Optional[str], Optional[str]]:
     """
     Extract opus, opus number, and work number from a work title string.
 
     Args:
-        work (str): Work title string to parse
+        work: Work title string to parse
 
     Returns:
-        tuple: (work_without_opus, work_number, opus, opus_number), where any field may be None
+        (work_without_opus, work_number, opus, opus_number), where any field may be None
     """
     # Either, or, both, or neither may be present
     work_number_opus_opus_number_match = re.search(r'(.+)\s(No\s\d+)(.+),*\s(Op\s\d+)\s(No\s\d+)(.*)', work)
@@ -371,15 +380,15 @@ def parse_opus_opusnumber_worknumber_from_title(work):
         work_number = None
     return work, work_number, opus, opus_number
 
-def parse_catalog_from_title(work):
+def parse_catalog_from_title(work: str) -> tuple[str, Optional[str]]:
     """
     Extract catalog number from a work title string.
 
     Args:
-        work (str): Work title string to parse
+        work: Work title string to parse
 
     Returns:
-        tuple: (work_without_catalog, catalog_number), where catalog_number may be None
+        (work_without_catalog, catalog_number), where catalog_number may be None
     """
     # Check that CATALOG # ends with a digit to avoid WORKs with commas in the name, but with out CATALOG #
     catalog_match = re.search(r'(.+),(.+\d$)', work)
@@ -390,15 +399,15 @@ def parse_catalog_from_title(work):
         catalog_number = None
     return work, catalog_number
 
-def parse_initialkey_from_title(work):
+def parse_initialkey_from_title(work: str) -> tuple[str, Optional[str]]:
     """
     Extract key signature from a work title string.
 
     Args:
-        work (str): Work title string to parse
+        work: Work title string to parse
 
     Returns:
-        tuple: (work_without_key, key), where key may be None
+        (work_without_key, key), where key may be None
     """
     # This avoids titles with ' in ' in them
     key_match = re.search(r'(.+)\sin\s([A-G]$|[A-G]\sminor|[A-G]-flat|[A-G]-sharp)', work)
@@ -409,7 +418,9 @@ def parse_initialkey_from_title(work):
         initial_key = None
     return work, initial_key
     
-def parse_fields_from_title_tag(track_path):
+def parse_fields_from_title_tag(track_path: str) -> tuple[
+    str, Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]
+]:
     """
     Extract track info from the track_path.
 
@@ -435,11 +446,11 @@ def parse_fields_from_title_tag(track_path):
     Work
 
     Args:
-        track_path (str): Path to the FLAC audio file
-        
+        track_path: Path to the FLAC audio file
+
     Returns:
-        tuple: track_number, work, work_number, initial_key, catalog_number, opus, opus_number, epithet, movement
-            
+        (work, work_number, initial_key, catalog_number, opus, opus_number, epithet, movement)
+
     Note:
         Any tag that cannot be read will return None for that field
     """
@@ -476,7 +487,19 @@ def parse_fields_from_title_tag(track_path):
     
     return work, work_number, initial_key, catalog_number, opus, opus_number, epithet, movement
     
-def get_tags_from_file_without_title_tag(track_path):
+def get_tags_from_file_without_title_tag(track_path: str) -> tuple[
+    Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]
+]:
+    """
+    Read the work fields straight from the file's own tags, for a file with no Title tag to parse.
+
+    Args:
+        track_path: Path to the FLAC audio file
+
+    Returns:
+        (work, work_number, initial_key, catalog_number, opus, opus_number, epithet, movement);
+        any tag that cannot be read is None
+    """
 
     # Extract album, year_recorded, orchestra, conductor
     audio_file = mutagen.flac.FLAC(track_path)
@@ -530,15 +553,17 @@ def get_tags_from_file_without_title_tag(track_path):
 
 # Master function that integrates the above functions: get_track_string_from_track_path, 
 # parse_fields_from_matching_track_string, get_tags_from_file_with_unmatched_track_string
-def get_track_fields_from_track_path(track_path):
+def get_track_fields_from_track_path(track_path: str) -> tuple[
+    Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]
+]:
     """
     Extract track information from the track path
 
     Args:
-        track_path (str): Path to the track file.
-    
+        track_path: Path to the track file.
+
     Returns:
-        tuple: (track_number, work, work_number, initial_key, catalog_number, opus, opus_number, epithet, movement)
+        (track_number, work, work_number, initial_key, catalog_number, opus, opus_number, epithet, movement)
     """
 
     # Attempt to read the title string:
@@ -564,16 +589,16 @@ def get_track_fields_from_track_path(track_path):
 ### Read remaining tags: composer, genre
 ################################################################################
 
-def get_genre_composer_tags_from_file(track_path):
+def get_genre_composer_tags_from_file(track_path: str) -> tuple[Optional[str], Optional[str]]:
     """
     Extract track metadata from FLAC file tags
     
     Args:
-        track_path (str): Path to the FLAC audio file
-        
+        track_path: Path to the FLAC audio file
+
     Returns:
-        tuple: (genre, composer)
-            
+        (genre, composer)
+
     Note:
         Any tag that cannot be read will return None for that field
     """
@@ -597,15 +622,15 @@ def get_genre_composer_tags_from_file(track_path):
 ### Master function to get track- and album-level tags
 ################################################################################
 
-def get_tags(tags_df):
+def get_tags(tags_df: pd.DataFrame) -> pd.DataFrame:
     """
     Extract tags from file paths and update the dataframe.
 
     Args:
-        tags_df (pd.DataFrame): DataFrame with track paths as index and columns for tags.
+        tags_df: DataFrame with track paths as index and columns for tags.
 
     Returns:
-        pd.DataFrame: Updated DataFrame with extracted tags.
+        Updated DataFrame with extracted tags.
     """
 
     total_files = len(tags_df)

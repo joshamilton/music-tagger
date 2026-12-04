@@ -10,6 +10,7 @@
 ################################################################################
 ### Import packages
 ################################################################################
+import argparse
 import logging
 import os
 
@@ -28,7 +29,16 @@ REMOVE_EXTENSIONS = frozenset({
     '.jpg', '.png', '.tif', '.bmp',
 })
 
-def find_files_to_remove(directory):
+def find_files_to_remove(directory: str) -> list[str]:
+    """
+    Find every file under a folder whose extension is on the removal list.
+
+    Args:
+        directory: Folder to scan.
+
+    Returns:
+        Sorted paths of the files to remove.
+    """
     logger.info('Scanning directory for files to remove...')
     files_to_remove = []
     for root, _, files in walk_with_progress(directory, desc="Scanning directory", unit="folder"):
@@ -40,7 +50,19 @@ def find_files_to_remove(directory):
                 logger.debug(f"Remove candidate: {file_path}")
     return sorted(files_to_remove)
 
-def remove_files(files):
+def remove_files(files: list[str]) -> list[str]:
+    """
+    Delete the given files.
+
+    Args:
+        files: Paths to delete.
+
+    Returns:
+        Paths that could not be deleted because the file was busy.
+
+    Raises:
+        OSError: For any failure other than a busy file.
+    """
     busy_files = []
     for file in tqdm(files, desc="Removing files"):
         try:
@@ -56,13 +78,13 @@ def remove_files(files):
 ### Define run function
 ################################################################################
 
-def run(args):
+def run(args: argparse.Namespace) -> None:
     """
     Run remove-flac: delete FLAC, log, cue, accurip, playlist, and image
     files recursively under --dir.
 
     Args:
-        args (argparse.Namespace): Parsed arguments with dir.
+        args: Parsed arguments with dir.
     """
     files_to_remove = find_files_to_remove(args.dir)
     busy_files = remove_files(files_to_remove)

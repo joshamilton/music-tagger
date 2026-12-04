@@ -203,6 +203,10 @@ def test_split_and_alphabetize_sorts_case_insensitively():
     assert result == 'Beefheart; zappa'
 
 
+def test_split_and_alphabetize_keeps_one_trailing_space_after_an_ellipsis():
+    assert split_and_alphabetize('For My Pain ... ') == 'For My Pain ... '
+    assert split_and_alphabetize('For My Pain ... ; Abba') == 'Abba; For My Pain ... '
+
 def test_split_and_alphabetize_trims_whitespace_around_tokens():
     result = split_and_alphabetize(' Pixies ;  The Who ', titlecase_each=False)
     assert result == 'Pixies; The Who'

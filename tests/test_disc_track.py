@@ -246,11 +246,102 @@ def test_single_disc_folder_is_flagged():
     assert result.plan.blocked is True
 
 
-def test_non_contiguous_disc_numbers_are_flagged():
+def test_gap_between_discs_that_hold_audio_is_renumbered_not_blocked():
     data = _multi_disc([5, 5], folder_names=["Disc 1", "Disc 3"], disc_tags=["1", "3"])
     result = analyze_disc_track(data)
-    assert any("not contiguous" in r for r in result.flag_reasons)
+    assert any("not contiguous" in r and "renumbered" in r for r in result.flag_reasons)
+    assert result.plan.blocked is False
+    assert result.plan.renumber_renames == [("Disc 3", "Disc 2")]
+    assert result.plan.folder_renames_to_apply() == [("Disc 3", "Disc 2")]
+    assert result.disc_labels == {"Disc 1": "Disc 1", "Disc 3": "Disc 2"}
+    # Only the tracks of the renumbered disc get a new DISCNUMBER.
+    changed = {path: target['discnumber'] for path, target in result.plan.tag_targets.items()}
+    assert set(changed.values()) == {"2"}
+    assert all("/Disc 3/" in path for path in changed)
+    assert len(changed) == 5
+
+
+def test_empty_disc_folders_are_deleted_and_the_discs_renumbered():
+    # Folders 1..4; audio in 1 and 4 only (a folder with nothing to keep reads False).
+    data = _multi_disc(
+        [3, 3], folder_names=["Disc 1", "Disc 4"], disc_tags=["1", "4"],
+        extra_subfolders={"Disc 2": False, "Disc 3": False},
+    )
+    result = analyze_disc_track(data)
+    plan = result.plan
+    assert plan.blocked is False
+    assert plan.subfolder_deletions == ["Disc 2", "Disc 3"]
+    assert plan.renumber_renames == [("Disc 4", "Disc 2")]
+    assert any("'Disc 2' holds no audio" in r and "will be deleted" in r for r in result.flag_reasons)
+    assert result.disc_labels == {"Disc 1": "Disc 1", "Disc 4": "Disc 2"}
+
+
+def test_empty_disc_folder_at_the_end_is_deleted_without_renumbering():
+    data = _multi_disc([3, 3], extra_subfolders={"Disc 3": False})
+    result = analyze_disc_track(data)
+    assert result.plan.subfolder_deletions == ["Disc 3"]
+    assert result.plan.renumber_renames == []
+    assert result.plan.blocked is False
+
+
+def test_renumbering_changes_the_padding_width_of_every_folder():
+    # Four discs numbered 1, 2, 8, 12 are padded to two digits; as discs 1..4
+    # they are padded to one.
+    data = _multi_disc(
+        [2, 2, 2, 2], folder_names=["Disc 01", "Disc 02", "Disc 08", "Disc 12"],
+        disc_tags=["01", "02", "08", "12"],
+    )
+    result = analyze_disc_track(data)
+    assert result.plan.renumber_renames == [
+        ("Disc 01", "Disc 1"), ("Disc 02", "Disc 2"), ("Disc 08", "Disc 3"), ("Disc 12", "Disc 4"),
+    ]
+    targets = {path.split("/")[3]: t['discnumber'] for path, t in result.plan.tag_targets.items()}
+    assert targets == {"Disc 01": "1", "Disc 02": "2", "Disc 08": "3", "Disc 12": "4"}
+
+
+def test_discs_that_already_run_1_to_d_are_not_renumbered():
+    result = analyze_disc_track(_multi_disc([3, 3, 3]))
+    assert result.flag_reasons == []
+    assert result.plan.renumber_renames == []
+    assert result.plan.subfolder_deletions == []
+
+
+def test_disc_folder_with_no_audio_that_holds_a_file_to_keep_blocks():
+    # A True flag with no tracks inside is a .pdf (or another keep file other
+    # than .cue/.log): deleting it cannot be undone.
+    data = _multi_disc([3, 3], extra_subfolders={"Disc 3": True})
+    result = analyze_disc_track(data)
     assert result.plan.blocked is True
+    assert result.plan.manual_subfolders == ["Disc 3"]
+    assert result.plan.subfolder_deletions == []
+    assert any("holds no audio but holds a file to keep" in r for r in result.flag_reasons)
+
+
+def test_renumbering_is_not_applied_to_a_blocked_album():
+    # A non-disc subfolder that holds a file to keep blocks the album.
+    data = _multi_disc(
+        [3, 3], folder_names=["Disc 1", "Disc 3"], disc_tags=["1", "3"],
+        extra_subfolders={"Bonus": True},
+    )
+    result = analyze_disc_track(data)
+    assert result.plan.blocked is True
+    assert result.plan.renumber_renames == [("Disc 3", "Disc 2")]
+    assert result.plan.folder_renames_to_apply() == []  # Tier 1 only: no padding rename needed
+
+
+def test_duplicate_disc_numbers_still_block_and_are_not_renumbered():
+    data = _multi_disc([2, 2], folder_names=["Disc 1", "CD 1"], disc_tags=["1", "1"])
+    result = analyze_disc_track(data)
+    assert result.plan.blocked is True
+    assert result.plan.renumber_renames == []
+    assert any("duplicate disc numbers" in r for r in result.flag_reasons)
+
+
+def test_disc_folders_are_left_alone_when_no_disc_holds_audio():
+    data = DiscTrackInput(album_path="/lib/Album", subfolders={"Disc 1": False, "Disc 2": False}, tracks=[])
+    result = analyze_disc_track(data)
+    assert result.plan.subfolder_deletions == []
+    assert result.plan.renumber_renames == []
 
 ################################################################################
 ### DISCNUMBER tag (multi-disc)
@@ -297,6 +388,27 @@ def test_missing_discnumber_on_multi_disc_is_flagged():
     data.tracks[0].discnumber_raw = None
     result = analyze_disc_track(data)
     assert any("DISCNUMBER missing" in r for r in result.flag_reasons)
+    assert result.plan.blocked is True
+
+
+def test_discnumber_missing_on_every_track_is_set_from_the_folder():
+    data = _multi_disc([2, 2, 2])
+    for track in data.tracks:
+        track.discnumber_raw = None
+    result = analyze_disc_track(data)
+    assert any("will be set from the disc folder" in r for r in result.flag_reasons)
+    assert result.plan.blocked is False
+    for track in data.tracks:
+        expected = track.disc_folder.split()[-1]
+        assert result.plan.tag_targets[track.full_path]['discnumber'] == expected
+
+
+def test_discnumber_missing_on_every_track_with_a_loose_track_is_still_blocked():
+    data = _multi_disc([2, 2])
+    for track in data.tracks:
+        track.discnumber_raw = None
+    data.tracks.append(_track(None, '', '03', "03 - Loose.flac"))
+    result = analyze_disc_track(data)
     assert result.plan.blocked is True
 
 ################################################################################
@@ -599,3 +711,52 @@ def test_rename_track_file_reports_when_target_exists(tmp_path):
     error = rename_track_file(str(clash), '07')
     assert error is not None
     assert "already exists" in error
+
+################################################################################
+### Deleting empty discs and renumbering (apply)
+################################################################################
+
+def test_delete_then_renumber_moves_the_discs_into_the_freed_names(tmp_path, caplog):
+    album = tmp_path / "Album"
+    for name in ("Disc 1", "Disc 2", "Disc 3"):
+        (album / name).mkdir(parents=True)
+    (album / "Disc 1" / "01 - A.flac").write_text("x")
+    (album / "Disc 2" / "Album - Disc 2.cue").write_text("x")  # no audio: goes with its folder
+    (album / "Disc 3" / "01 - B.flac").write_text("x")
+    plan = DiscTrackPlan(subfolder_deletions=["Disc 2"], renumber_renames=[("Disc 3", "Disc 2")])
+
+    with caplog.at_level("WARNING"):
+        deletion_errors = apply_subfolder_deletions(str(album), plan)
+        rename_errors = apply_disc_folder_renames(str(album), plan)
+
+    assert deletion_errors == [] and rename_errors == []
+    assert sorted(p.name for p in album.iterdir()) == ["Disc 1", "Disc 2"]
+    assert (album / "Disc 2" / "01 - B.flac").is_file()
+    assert not (album / "Disc 2" / "Album - Disc 2.cue").exists()
+    assert "Album - Disc 2.cue" in caplog.text  # the files that went are logged
+
+
+def test_renaming_before_deleting_would_collide(tmp_path):
+    album = tmp_path / "Album"
+    for name in ("Disc 2", "Disc 3"):
+        (album / name).mkdir(parents=True)
+    plan = DiscTrackPlan(renumber_renames=[("Disc 3", "Disc 2")])
+
+    errors = apply_disc_folder_renames(str(album), plan)
+
+    assert any("target already exists" in e for e in errors)
+
+
+def test_a_blocked_plan_applies_the_tier_1_renames_not_the_renumbering(tmp_path):
+    album = tmp_path / "Album"
+    for name in ("Disc 01", "Disc 03"):
+        (album / name).mkdir(parents=True)
+    plan = DiscTrackPlan(
+        blocked=True,
+        disc_folder_renames=[("Disc 01", "Disc 1")],
+        renumber_renames=[("Disc 03", "Disc 2")],
+    )
+
+    assert apply_disc_folder_renames(str(album), plan) == []
+
+    assert sorted(p.name for p in album.iterdir()) == ["Disc 03", "Disc 1"]

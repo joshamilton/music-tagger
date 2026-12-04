@@ -21,16 +21,18 @@
 ### Import packages
 ################################################################################
 
+import argparse
 import csv
 import io
 import logging
 import math
 import os
 import re
+from typing import Any, Optional
 
 from PIL import Image # 1: convert images to jpg
 from fpdf import FPDF # 2: create a PDF from images
-from pypdf import PdfReader, PdfWriter # 3: merge / inspect / rewrite PDFs
+from pypdf import PageObject, PdfReader, PdfWriter # 3: merge / inspect / rewrite PDFs
 from tqdm import tqdm
 
 from utils import EXCLUDED_DIR_NAMES, filter_excluded_dirs, prune_excluded_dirs
@@ -41,16 +43,16 @@ logger = logging.getLogger(__name__)
 ### Define functions for creating Scans.pdf
 ################################################################################
 
-def collect_files(directory, valid_extensions):
+def collect_files(directory: str, valid_extensions: set[str]) -> tuple[list[str], list[str]]:
     """
     Collect image and PDF files from the directory.
 
     Args:
-        directory (str): Path to the directory.
-        valid_extensions (set): Set of valid file extensions.
+        directory: Path to the directory.
+        valid_extensions: Set of valid file extensions.
 
     Returns:
-        tuple: Lists of image files and PDF files.
+        Lists of image files and PDF files.
     """
     image_files = []
     pdf_files = []
@@ -74,7 +76,7 @@ SANE_DPI_MAX = 1200
 DEFAULT_DPI = 72
 
 
-def sane_dpi(value):
+def sane_dpi(value: Any) -> tuple[float, bool]:
     """
     Clamp a DPI value to a physically reasonable range.
 
@@ -86,7 +88,7 @@ def sane_dpi(value):
         value: The reported DPI value (any type).
 
     Returns:
-        tuple: (sane_value, was_clamped)
+        (sane_value, was_clamped)
     """
     try:
         v = float(value)
@@ -97,16 +99,13 @@ def sane_dpi(value):
     return v, False
 
 
-def create_image_pdf(image_files, temp_image_pdf):
+def create_image_pdf(image_files: list[str], temp_image_pdf: str) -> None:
     """
     Create a temporary PDF from image files.
 
     Args:
-        image_files (list): List of image file paths.
-        temp_image_pdf (str): Path to the temporary PDF file.
-
-    Returns:
-        None
+        image_files: List of image file paths.
+        temp_image_pdf: Path to the temporary PDF file.
     """
     pdf = FPDF(unit="pt")
     for image_file in image_files:
@@ -142,16 +141,13 @@ def create_image_pdf(image_files, temp_image_pdf):
     pdf.output(temp_image_pdf)
 
 
-def merge_pdfs(pdf_files, output_path):
+def merge_pdfs(pdf_files: list[str], output_path: str) -> None:
     """
     Merge all PDFs into a single file.
 
     Args:
-        pdf_files (list): List of PDF file paths.
-        output_path (str): Path to the output PDF file.
-
-    Returns:
-        None
+        pdf_files: List of PDF file paths.
+        output_path: Path to the output PDF file.
     """
     writer = PdfWriter()
     for pdf_file in pdf_files:
@@ -164,15 +160,12 @@ def merge_pdfs(pdf_files, output_path):
         writer.write(f)
 
 
-def delete_original_files(files):
+def delete_original_files(files: list[str]) -> None:
     """
     Delete original files.
 
     Args:
-        files (list): List of file paths to delete.
-
-    Returns:
-        None
+        files: List of file paths to delete.
     """
     for file in files:
         if os.path.basename(file).lower() == "scans.pdf":
@@ -184,7 +177,15 @@ def delete_original_files(files):
         except Exception as e:
             logger.error(f"Error deleting file {file}: {e}")
 
-def create_scans(subdirectory_path, dry_run, writer):
+def create_scans(subdirectory_path: str, dry_run: bool, writer: Any) -> None:
+    """
+    Merge every image and PDF under a folder into one Scans.pdf.
+
+    Args:
+        subdirectory_path: Folder to process.
+        dry_run: If True, only record what would be included.
+        writer: csv.writer for action records.
+    """
     valid_extensions = {'.jpg', '.jpeg', '.png', '.tiff', '.bmp', '.svg', '.pdf'}
     image_files, pdf_files = collect_files(subdirectory_path, valid_extensions)
 
@@ -199,18 +200,20 @@ def create_scans(subdirectory_path, dry_run, writer):
             writer.writerow([subdirectory_path, file])
         return
 
+    original_files = image_files + pdf_files
     temp_image_pdf = os.path.join(subdirectory_path, "temp_images.pdf")
+    pdfs_to_merge = list(pdf_files)
     if image_files:
         create_image_pdf(image_files, temp_image_pdf)
-        pdf_files.insert(0, temp_image_pdf)
+        pdfs_to_merge.insert(0, temp_image_pdf)
 
     output_path = os.path.join(subdirectory_path, "Scans.pdf")
-    merge_pdfs(pdf_files, output_path)
+    merge_pdfs(pdfs_to_merge, output_path)
 
     if os.path.exists(temp_image_pdf):
         os.remove(temp_image_pdf)
 
-    delete_original_files(image_files + pdf_files)
+    delete_original_files(original_files)
     logger.info(f"Scans.pdf created at: {output_path}")
 
 
@@ -224,15 +227,15 @@ def create_scans(subdirectory_path, dry_run, writer):
 OVERSIZE_LIMIT_PT = 14400
 
 
-def find_oversized_pages(pdf_path):
+def find_oversized_pages(pdf_path: str) -> list[tuple[int, float, float]]:
     """
     Identify pages whose MediaBox is wider or taller than OVERSIZE_LIMIT_PT.
 
     Args:
-        pdf_path (str): Path to the PDF file.
+        pdf_path: Path to the PDF file.
 
     Returns:
-        list: Tuples of (page_index, width_pt, height_pt) for offending pages.
+        Tuples of (page_index, width_pt, height_pt) for offending pages.
     """
     reader = PdfReader(pdf_path)
     oversized = []
@@ -245,7 +248,7 @@ def find_oversized_pages(pdf_path):
     return oversized
 
 
-def rebuild_oversized_page(page):
+def rebuild_oversized_page(page: PageObject) -> Optional[tuple[bytes, str, int, int]]:
     """
     Extract the single embedded image from a page so it can be re-rendered
     onto a sanely-sized page.
@@ -254,8 +257,8 @@ def rebuild_oversized_page(page):
         page: A pypdf PageObject.
 
     Returns:
-        tuple or None: (image_bytes, format, width_px, height_px) when the
-        page contains exactly one embedded image; otherwise None.
+        (image_bytes, format, width_px, height_px) when the page contains
+        exactly one embedded image; otherwise None.
     """
     try:
         images = list(page.images)
@@ -277,13 +280,21 @@ def rebuild_oversized_page(page):
     return buf.getvalue(), fmt, width_px, height_px
 
 
-def _build_replacement_page_pdf(image_bytes, fmt, width_px, height_px):
+def _build_replacement_page_pdf(
+    image_bytes: bytes, fmt: str, width_px: int, height_px: int
+) -> bytes:
     """
     Build a single-page PDF (in memory) sized to the image's pixel dims at
     72 dpi, with the image filling the page.
 
+    Args:
+        image_bytes: The encoded image.
+        fmt: 'JPEG' or 'PNG'.
+        width_px: Image width in pixels.
+        height_px: Image height in pixels.
+
     Returns:
-        bytes: The PDF file contents.
+        The PDF file contents.
     """
     width_pt = float(width_px)
     height_pt = float(height_px)
@@ -296,7 +307,7 @@ def _build_replacement_page_pdf(image_bytes, fmt, width_px, height_px):
     return bytes(pdf.output())
 
 
-def fix_scans_pdf(pdf_path, dry_run, writer):
+def fix_scans_pdf(pdf_path: str, dry_run: bool, writer: Any) -> None:
     """
     Detect (and optionally repair) a Scans.pdf with oversized pages.
 
@@ -306,12 +317,9 @@ def fix_scans_pdf(pdf_path, dry_run, writer):
     file is written next to the original and atomically swapped in.
 
     Args:
-        pdf_path (str): Path to the Scans.pdf to inspect.
-        dry_run (bool): If True, only report; do not modify files.
-        writer (csv.writer): CSV writer for action records.
-
-    Returns:
-        None
+        pdf_path: Path to the Scans.pdf to inspect.
+        dry_run: If True, only report; do not modify files.
+        writer: csv.writer for action records.
     """
     try:
         oversized = find_oversized_pages(pdf_path)
@@ -379,15 +387,15 @@ def fix_scans_pdf(pdf_path, dry_run, writer):
 ### Define functions for renaming "Disc" folders
 ################################################################################
 
-def identify_and_map_disc_folders(directory):
+def identify_and_map_disc_folders(directory: str) -> list[tuple[str, str]]:
     """
     Identify disc folders and map them to new names in the format 'Disc #'.
 
     Args:
-        directory (str): Path to the directory containing potential disc folders.
+        directory: Path to the directory containing potential disc folders.
 
     Returns:
-        list: A list of tuples containing the original folder path and revised folder name.
+        A list of tuples containing the original folder path and revised folder name.
     """
     disc_folders = []
     non_disc_folders = []
@@ -446,7 +454,15 @@ def identify_and_map_disc_folders(directory):
     return folder_mappings
 
 
-def rename_disc_folders(subdirectory_path, dry_run, writer):
+def rename_disc_folders(subdirectory_path: str, dry_run: bool, writer: Any) -> None:
+    """
+    Rename an album's disc-like folders to 'Disc #'.
+
+    Args:
+        subdirectory_path: The album folder.
+        dry_run: If True, only record what would be renamed.
+        writer: csv.writer for action records.
+    """
     mappings = identify_and_map_disc_folders(subdirectory_path)
 
     for original_path, new_name in mappings:
@@ -467,17 +483,14 @@ def rename_disc_folders(subdirectory_path, dry_run, writer):
 ### Define functions for removing miscellaneous files
 ################################################################################
 
-def cleanup_directory(subdirectory_path, dry_run, writer):
+def cleanup_directory(subdirectory_path: str, dry_run: bool, writer: Any) -> None:
     """
     Removes miscellaneous files and empty directories within the given subdirectory.
 
     Args:
-        subdirectory_path (str): Path to the subdirectory to clean up.
-        dry_run (bool): If True, logs the actions without making changes.
-        writer (csv.writer): CSV writer object for logging actions.
-
-    Returns:
-        None
+        subdirectory_path: Path to the subdirectory to clean up.
+        dry_run: If True, logs the actions without making changes.
+        writer: csv.writer object for logging actions.
     """
     # Define the set of file extensions to keep
     files_to_keep = {".pdf", ".log", ".cue", ".flac", ".ape", ".wv", ".wav"}
@@ -521,12 +534,12 @@ def cleanup_directory(subdirectory_path, dry_run, writer):
 ### Define run function
 ################################################################################
 
-def run(args):
+def run(args: argparse.Namespace) -> None:
     """
     Organize album directories: Scans.pdf, disc folder renaming, and cleanup.
 
     Args:
-        args (argparse.Namespace): Parsed arguments with dir, mode, dry_run, output_csv.
+        args: Parsed arguments with dir, mode, dry_run, output_csv.
     """
     # Set default output CSV path if not provided
     output_csv = args.output_csv or os.path.join(args.dir, "output.csv")

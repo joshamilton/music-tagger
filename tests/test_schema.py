@@ -9,7 +9,17 @@
 
 import pytest
 
-from src.schema import _build_schema, get_schema, to_snake_case
+from src.audio_backend import FORMATS
+from src.schema import (
+    _build_all_schemas,
+    _build_schema,
+    _parse_library_formats,
+    get_library_format,
+    get_schema,
+    library_format_names,
+    resolve_library_format,
+    to_snake_case,
+)
 
 ################################################################################
 ### to_snake_case
@@ -157,3 +167,109 @@ def test_classical_schema_has_no_allowed_groupings():
 def test_build_schema_no_groupings_key_gives_empty_allowed_groupings():
     schema = _build_schema('popular', {})
     assert schema.allowed_groupings == frozenset()
+
+################################################################################
+### library_formats
+################################################################################
+
+LOSSLESS_ENTRY = {
+    'audio_extension': '.flac',
+    'allowed_extensions': ['.flac', '.cue', '.log', '.pdf'],
+    'allowed_filenames': ['README.txt', 'Setlist Info.txt'],
+}
+
+@pytest.mark.parametrize('name', [
+    '01 - A.flac', 'B.FLAC', 'Album.cue', 'Album.log', 'Scans.pdf', 'README.txt', 'Setlist Info.txt',
+])
+def test_lossless_allows(name):
+    assert get_library_format('lossless').is_allowed_file(name) is True
+
+@pytest.mark.parametrize('name', [
+    '01 - A.mp3', 'cover.jpg', '.DS_Store', 'notes.txt', 'readme.txt', 'x.m3u', 'catalog-popular.db',
+])
+def test_lossless_does_not_allow(name):
+    assert get_library_format('lossless').is_allowed_file(name) is False
+
+@pytest.mark.parametrize('name', ['01 - A.mp3', 'B.MP3', 'Scans.pdf', 'README.txt', 'Setlist Info.txt'])
+def test_lossy_allows(name):
+    assert get_library_format('lossy').is_allowed_file(name) is True
+
+@pytest.mark.parametrize('name', [
+    '01 - A.flac', 'Album.cue', 'Album.log', 'cover.jpg', '.DS_Store', 'notes.txt', 'readme.txt', 'Thumbs.db',
+])
+def test_lossy_does_not_allow(name):
+    assert get_library_format('lossy').is_allowed_file(name) is False
+
+def test_library_format_audio_extensions_are_ones_the_tool_can_open():
+    extensions = {fmt.extension for fmt in FORMATS.values()}
+    for name in library_format_names():
+        assert get_library_format(name).audio_extension in extensions
+
+def test_library_format_names():
+    assert library_format_names() == ['lossless', 'lossy']
+
+def test_get_library_format_unknown_name_raises():
+    with pytest.raises(ValueError, match="Unknown --library-format 'mp3'"):
+        get_library_format('mp3')
+
+def test_library_types_list_their_copies():
+    assert get_schema('classical').library_formats == ('lossless',)
+    assert get_schema('popular').library_formats == ('lossless', 'lossy')
+
+def test_parse_library_formats_lowercases_extensions():
+    entry = dict(LOSSLESS_ENTRY, audio_extension='.FLAC', allowed_extensions=['.FLAC', '.Cue'])
+    fmt = _parse_library_formats({'lossless': entry})['lossless']
+    assert fmt.audio_extension == '.flac'
+    assert fmt.allowed_extensions == frozenset({'.flac', '.cue'})
+
+def test_parse_library_formats_missing_section_raises():
+    with pytest.raises(ValueError, match="'library_formats' is missing"):
+        _parse_library_formats(None)
+
+def test_parse_library_formats_audio_extension_not_allowed_raises():
+    entry = dict(LOSSLESS_ENTRY, audio_extension='.mp3')
+    with pytest.raises(ValueError, match="audio_extension '.mp3' is not in allowed_extensions"):
+        _parse_library_formats({'lossless': entry})
+
+def test_parse_library_formats_extension_without_dot_raises():
+    entry = dict(LOSSLESS_ENTRY, allowed_extensions=['.flac', 'pdf'])
+    with pytest.raises(ValueError, match="'pdf' is not a file extension with a leading dot"):
+        _parse_library_formats({'lossless': entry})
+
+def test_parse_library_formats_empty_extensions_raises():
+    entry = dict(LOSSLESS_ENTRY, allowed_extensions=[])
+    with pytest.raises(ValueError, match="has no allowed_extensions"):
+        _parse_library_formats({'lossless': entry})
+
+def test_build_all_schemas_unknown_library_format_raises():
+    data = {
+        'library_formats': {'lossless': LOSSLESS_ENTRY},
+        'classical': {'library_formats': ['lossless']},
+        'popular': {'library_formats': ['lossless', 'lossy']},
+    }
+    with pytest.raises(ValueError, match="'popular' lists library format 'lossy'"):
+        _build_all_schemas(data)
+
+def test_build_all_schemas_type_without_library_formats_raises():
+    data = {
+        'library_formats': {'lossless': LOSSLESS_ENTRY},
+        'classical': {'library_formats': ['lossless']},
+        'popular': {},
+    }
+    with pytest.raises(ValueError, match="'popular' lists no library_formats"):
+        _build_all_schemas(data)
+
+def test_resolve_library_format_classical_defaults_to_lossless():
+    assert resolve_library_format('classical', None).name == 'lossless'
+
+def test_resolve_library_format_popular_takes_the_named_copy():
+    assert resolve_library_format('popular', 'lossy').name == 'lossy'
+    assert resolve_library_format('popular', 'lossless').name == 'lossless'
+
+def test_resolve_library_format_popular_needs_a_name():
+    with pytest.raises(ValueError, match="--library-format is required with --library-type popular"):
+        resolve_library_format('popular', None)
+
+def test_resolve_library_format_classical_refuses_lossy():
+    with pytest.raises(ValueError, match="--library-type classical supports only --library-format lossless"):
+        resolve_library_format('classical', 'lossy')
