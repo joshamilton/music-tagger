@@ -13,18 +13,21 @@ import pandas as pd
 import re
 import mutagen
 import mutagen.flac
-import mutagen.easyid3
+import mutagen.id3
 from collections import defaultdict
 from tqdm import tqdm  # For better progress tracking
 
 from utils import (
     album_folder_for_file,
+    build_safe_filename,
     filenames_match,
     get_audio_md5,
     is_missing_checksum,
     normalize_nfc,
     parse_track_number,
+    real_path,
     repair_missing_checksum,
+    same_fs_object,
     track_pad_width,
 )
 
@@ -35,8 +38,16 @@ logger = logging.getLogger(__name__)
 ################################################################################
 
 ### Build title tag
-def build_title(work, work_number='', catalog_number='', opus='', opus_number='',
-                 initial_key='', epithet='', movement=''):
+def build_title(
+    work: str,
+    work_number: str = '',
+    catalog_number: str = '',
+    opus: str = '',
+    opus_number: str = '',
+    initial_key: str = '',
+    epithet: str = '',
+    movement: str = '',
+) -> str:
     """
     Build the Title tag from its component fields.
 
@@ -45,17 +56,17 @@ def build_title(work, work_number='', catalog_number='', opus='', opus_number=''
     form the final title, normalized to a single consistent Unicode form.
 
     Args:
-        work (str): Work name.
-        work_number (str): Work number, e.g. "No 2".
-        catalog_number (str): Catalog number, e.g. "BWV 1006".
-        opus (str): Opus, e.g. "Op 27".
-        opus_number (str): Opus number, e.g. "No 2".
-        initial_key (str): Key signature, e.g. "C minor".
-        epithet (str): Epithet, e.g. "Moonlight".
-        movement (str): Movement, e.g. "I. Allegro".
+        work: Work name.
+        work_number: Work number, e.g. "No 2".
+        catalog_number: Catalog number, e.g. "BWV 1006".
+        opus: Opus, e.g. "Op 27".
+        opus_number: Opus number, e.g. "No 2".
+        initial_key: Key signature, e.g. "C minor".
+        epithet: Epithet, e.g. "Moonlight".
+        movement: Movement, e.g. "I. Allegro".
 
     Returns:
-        str: The assembled title, normalized to NFC.
+        The assembled title, normalized to NFC.
     """
     title_parts = [work]
     if work_number:
@@ -76,38 +87,8 @@ def build_title(work, work_number='', catalog_number='', opus='', opus_number=''
     title = ''.join(title_parts)
     return normalize_nfc(title)
 
-### Build filename
-def build_safe_filename(track_number, title, extension='.flac', max_bytes=255):
-    """
-    Build a filesystem-safe filename from a track number and title.
-
-    Replaces characters that are forbidden in filenames, then shortens the
-    title if needed so the full filename fits within max_bytes when UTF-8
-    encoded (some tracks span multiple works and their Title tag legitimately
-    exceeds the filesystem's filename length limit; the tag itself is left
-    untouched, only the on-disk filename is shortened). Truncation happens on
-    a UTF-8 character boundary so multi-byte characters are never split.
-
-    Args:
-        track_number (str): Track number, zero-padded as desired.
-        title (str): Title text to use for the filename.
-        extension (str): File extension, including the leading dot.
-        max_bytes (int): Maximum filename length in UTF-8 bytes.
-
-    Returns:
-        str: A filename of the form "{track_number} - {title}{extension}",
-            truncated if necessary to fit within max_bytes.
-    """
-    safe_title = re.sub(r'[\\/:*?"<>|]', '_', title)
-    prefix = f"{track_number} - "
-    budget = max_bytes - len((prefix + extension).encode('utf-8'))
-    encoded_title = safe_title.encode('utf-8')
-    if len(encoded_title) > budget:
-        safe_title = encoded_title[:budget].decode('utf-8', errors='ignore')
-    return f"{prefix}{safe_title}{extension}"
-
 ### Update tags
-def update_tags(tags_df):
+def update_tags(tags_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Update tags by reading from an Excel file.
 
@@ -116,10 +97,10 @@ def update_tags(tags_df):
     they're first tagged.
 
     Args:
-        tags_df (pd.DataFrame): DataFrame with track paths as index and columns for tags.
+        tags_df: DataFrame with track paths as index and columns for tags.
 
     Returns:
-        tuple: (successful_df, failed_df) containing the entries which were successfully processed and those which failed.
+        (successful_df, failed_df) containing the entries which were successfully processed and those which failed.
     """
 
     # Initialize tracking dataframes
@@ -170,10 +151,9 @@ def update_tags(tags_df):
         except Exception:
             pass
 
-        # Delete all ID3 tags
+        # Delete all ID3 tags (v1 and v2)
         try:
-            audio_file = mutagen.easyid3.EasyID3(file_path)
-            audio_file.delete()
+            mutagen.id3.delete(file_path)
         # ID3 tags may not exist
         except:
             pass
@@ -237,7 +217,14 @@ def update_tags(tags_df):
             current_file_name = os.path.basename(file_path)
             if not filenames_match(new_file_name, current_file_name):
                 new_file_path = os.path.join(os.path.dirname(file_path), new_file_name)
-                os.rename(file_path, new_file_path)
+                # real_path: new_file_path is built from the title (NFC); an
+                # existing file may be listed as NFD, so resolve it before
+                # os.rename can replace it without a warning.
+                existing = real_path(new_file_path)
+                if existing is not None and not same_fs_object(file_path, existing):
+                    logger.error(f"{file_path}: not renamed, target already exists: {new_file_path}")
+                else:
+                    os.rename(file_path, new_file_path)
 
         except Exception as e:
             failed_paths.append(file_path)

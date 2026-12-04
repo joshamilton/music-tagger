@@ -94,7 +94,7 @@ def test_resolve_album_list_discovers_under_dir(tmp_path):
     album.mkdir(parents=True)
     (album / "01.flac").write_text("dummy")
 
-    albums = resolve_album_list(Namespace(dir=str(root), scope_file=None, album_list=None, album_list_out=None))
+    albums = resolve_album_list(Namespace(dir=str(root), scope_file=None, album_list=None, album_list_out=None), '.flac')
     assert albums == [str(album)]
 
 
@@ -110,7 +110,7 @@ def test_resolve_album_list_scope_file_takes_priority(tmp_path):
         writer.writeheader()
         writer.writerow({'path': str(album), 'type': 'album', 'status': 'flagged', 'flag_reason': '', 'new_path': '', 'extra': ''})
 
-    albums = resolve_album_list(Namespace(dir=str(root), scope_file=str(scope_csv), album_list=None, album_list_out=None))
+    albums = resolve_album_list(Namespace(dir=str(root), scope_file=str(scope_csv), album_list=None, album_list_out=None), '.flac')
     assert albums == [str(album)]
 
 
@@ -122,8 +122,19 @@ def test_resolve_album_list_falls_back_to_album_list(tmp_path):
     album_list = tmp_path / "albums.txt"
     album_list.write_text(str(album) + "\n")
 
-    albums = resolve_album_list(Namespace(dir=str(root), scope_file=None, album_list=str(album_list), album_list_out=None))
+    albums = resolve_album_list(Namespace(dir=str(root), scope_file=None, album_list=str(album_list), album_list_out=None), '.flac')
     assert albums == [str(album)]
+
+
+def test_resolve_album_list_discovers_mp3_albums_for_lossy(tmp_path):
+    root = tmp_path / "lib"
+    album = root / "Album"
+    album.mkdir(parents=True)
+    (album / "01.mp3").write_text("dummy")
+
+    args = Namespace(dir=str(root), scope_file=None, album_list=None, album_list_out=None)
+    assert resolve_album_list(args, '.mp3') == [str(album)]
+    assert resolve_album_list(args, '.flac') == []
 
 
 def test_resolve_album_list_writes_album_list_out(tmp_path):
@@ -133,7 +144,7 @@ def test_resolve_album_list_writes_album_list_out(tmp_path):
     (album / "01.flac").write_text("dummy")
     out = tmp_path / "out.txt"
 
-    resolve_album_list(Namespace(dir=str(root), scope_file=None, album_list=None, album_list_out=str(out)))
+    resolve_album_list(Namespace(dir=str(root), scope_file=None, album_list=None, album_list_out=str(out)), '.flac')
     assert out.read_text().strip() == str(album)
 
 ################################################################################
@@ -143,31 +154,31 @@ def test_resolve_album_list_writes_album_list_out(tmp_path):
 def test_validate_standardize_args_dry_run_requires_dir(tmp_path):
     with pytest.raises(ValueError, match="--dir is required"):
         _validate_standardize_args(Namespace(mode='dry-run', dir=None, file_list=None,
-                                              scope_file=None, output_file=None))
+                                              scope_file=None, output_dir=None))
 
 
 def test_validate_standardize_args_dry_run_rejects_missing_dir(tmp_path):
     with pytest.raises(ValueError, match="Invalid or missing directory"):
         _validate_standardize_args(Namespace(mode='dry-run', dir='/does/not/exist',
-                                              file_list=None, scope_file=None, output_file=None))
+                                              file_list=None, scope_file=None, output_dir=None))
 
 
 def test_validate_standardize_args_apply_requires_file_list(tmp_path):
     with pytest.raises(ValueError, match="--file-list is required"):
         _validate_standardize_args(Namespace(mode='apply', dir=None, file_list=None,
-                                              scope_file=None, output_file=None))
+                                              scope_file=None, output_dir=None))
 
 
 def test_validate_standardize_args_apply_rejects_missing_file_list(tmp_path):
     with pytest.raises(ValueError, match="Invalid or missing --file-list"):
         _validate_standardize_args(Namespace(mode='apply', dir=None, file_list='/does/not/exist.csv',
-                                              scope_file=None, output_file=None))
+                                              scope_file=None, output_dir=None))
 
 
 def test_validate_standardize_args_scope_file_must_exist(tmp_path):
     with pytest.raises(ValueError, match="Invalid or missing --scope-file"):
         _validate_standardize_args(Namespace(mode='live', dir=str(tmp_path), file_list=None,
-                                              scope_file='/does/not/exist.csv', output_file=None))
+                                              scope_file='/does/not/exist.csv', output_dir=None))
 
 
 def test_validate_standardize_args_scope_file_rejects_apply_mode(tmp_path):
@@ -177,18 +188,18 @@ def test_validate_standardize_args_scope_file_rejects_apply_mode(tmp_path):
     file_list.write_text("path,type,status\n")
     with pytest.raises(ValueError, match="Do not combine --scope-file"):
         _validate_standardize_args(Namespace(mode='apply', dir=None, file_list=str(file_list),
-                                              scope_file=str(scope_file), output_file=None))
+                                              scope_file=str(scope_file), output_dir=None))
 
 
-def test_validate_standardize_args_output_file_parent_must_exist(tmp_path):
-    with pytest.raises(ValueError, match="Invalid or missing directory for --output-file"):
+def test_validate_standardize_args_output_dir_must_exist(tmp_path):
+    with pytest.raises(ValueError, match="Invalid --output-dir"):
         _validate_standardize_args(Namespace(mode='live', dir=str(tmp_path), file_list=None,
-                                              scope_file=None, output_file='/does/not/exist/out.csv'))
+                                              scope_file=None, output_dir='/does/not/exist'))
 
 
 def test_validate_standardize_args_live_valid(tmp_path):
     _validate_standardize_args(Namespace(mode='live', dir=str(tmp_path), file_list=None,
-                                          scope_file=None, output_file=str(tmp_path / "review.csv")))
+                                          scope_file=None, output_dir=str(tmp_path)))
 
 ################################################################################
 ### run: mode dispatch
@@ -199,7 +210,7 @@ def _dispatch_args(tmp_path, mode, library_type, **overrides):
     fields = {
         'mode': mode, 'library_type': library_type,
         'dir': str(tmp_path), 'file_list': None,
-        'scope_file': None, 'output_file': str(tmp_path / "out.csv"),
+        'scope_file': None, 'output_dir': str(tmp_path),
     }
     fields.update(overrides)
     return Namespace(**fields)
@@ -221,7 +232,7 @@ def test_run_dispatches_classical_apply(tmp_path, mocker):
     file_list = tmp_path / "x.csv"
     file_list.write_text("path,type,status\n")
     args = _dispatch_args(tmp_path, 'apply', 'classical', dir=None,
-                           file_list=str(file_list), output_file=None)
+                           file_list=str(file_list), output_dir=None)
     run(args)
     run_apply.assert_called_once_with(args)
 
@@ -244,7 +255,7 @@ def test_run_dispatches_popular_apply(tmp_path, mocker):
     file_list = tmp_path / "x.csv"
     file_list.write_text("path,type,status\n")
     args = _dispatch_args(tmp_path, 'apply', 'popular', dir=None,
-                           file_list=str(file_list), output_file=None)
+                           file_list=str(file_list), output_dir=None)
     run(args)
     run_apply.assert_called_once_with(args)
 

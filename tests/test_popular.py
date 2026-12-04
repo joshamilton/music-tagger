@@ -12,6 +12,7 @@ import unicodedata
 from src.popular import (
     PopularPath,
     decompose_popular_track_path,
+    find_library_root,
     library_scope_depth,
     resolve_library_root,
 )
@@ -147,6 +148,17 @@ def test_nfd_path_segments_are_normalized_to_nfc():
     assert result.album_basename == unicodedata.normalize('NFC', "[1974] Wåterloo")
     assert result.artist == unicodedata.normalize('NFC', result.artist)
 
+def test_nfd_album_path_keeps_the_on_disk_spelling():
+    # album_path must name the real folder. A folder stored as NFD is only
+    # found by its NFD name, so a rename or move built on an NFC album_path
+    # fails with "missing source".
+    nfd_album = unicodedata.normalize('NFD', "[1953] Rendez-Vous avec André Réwéliotty")
+    result = decompose_popular_track_path(
+        f"{ROOT}/Jazz/Bebop/Bechet, Sidney/Studio/{nfd_album}/01 - Track.flac", ROOT,
+    )
+    assert result.album_path == f"{ROOT}/Jazz/Bebop/Bechet, Sidney/Studio/{nfd_album}"
+    assert result.album_basename == unicodedata.normalize('NFC', nfd_album)
+
 ################################################################################
 ### resolve_library_root
 ################################################################################
@@ -209,3 +221,16 @@ def test_library_scope_depth_genre_folder():
 
 def test_library_scope_depth_artist_folder():
     assert library_scope_depth("/lib/Jazz/Bebop/Davis, Miles", "/lib") == 3
+
+################################################################################
+### find_library_root
+################################################################################
+
+def test_find_library_root_popular_walks_up_to_the_root():
+    assert find_library_root("/Volumes/TheLibrary/Audio/Lossy/Jazz/Bebop", SCHEMA) == \
+        "/Volumes/TheLibrary/Audio/Lossy"
+
+def test_find_library_root_classical_is_dir_itself():
+    # Classical has no Super-Genre folders, even when a folder name matches one.
+    assert find_library_root("/Volumes/TheLibrary/Audio/Lossless-Classical/Jazz", get_schema('classical')) == \
+        "/Volumes/TheLibrary/Audio/Lossless-Classical/Jazz"

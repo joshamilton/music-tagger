@@ -21,6 +21,7 @@
 
 import os
 from dataclasses import dataclass, field
+from typing import Optional
 
 from utils import filenames_match, find_cue_log_files, rename_within, sanitize_path_component
 
@@ -34,26 +35,29 @@ class CueLogResult:
     plan_cue_log's return.
 
     Attributes:
-        flags (list): (directory, filename, reason) per file that needs a
+        flags: (directory, filename, reason) per file that needs a
             human -- one entry per file, so a caller can build one row per
             file or join the reasons.
-        renames (list): (directory, old_name, new_name) per file whose
+        renames: (directory, old_name, new_name) per file whose
             name differs from the target. Safe to apply.
-        already_correct (list): (directory, old_name, new_name) per file
+        already_correct: (directory, old_name, new_name) per file
             that is already named correctly -- classical writes these as
             'skipped' rows; popular ignores them.
     """
-    flags: list = field(default_factory=list)
-    renames: list = field(default_factory=list)
-    already_correct: list = field(default_factory=list)
+    flags: list[tuple[str, str, str]] = field(default_factory=list)
+    renames: list[tuple[str, str, str]] = field(default_factory=list)
+    already_correct: list[tuple[str, str, str]] = field(default_factory=list)
 
     @property
-    def flag_reasons(self):
+    def flag_reasons(self) -> list[str]:
         """
         One string per flagged folder-and-reason, for a popular album row:
         "<reason>: <file>, <file>". The reason leads so the flag_reason
         column sorts with related flags next to each other; the file names
         follow, comma-joined and sorted.
+
+        Returns:
+            The reason strings, in the order the folders were first flagged.
         """
         grouped = {}
         for directory, name, reason in self.flags:
@@ -67,9 +71,15 @@ class CueLogResult:
 ### Plan
 ################################################################################
 
-def plan_cue_log(album_path, album_title, disc_labels, *,
-                 unresolved_reason="the ALBUM tag does not resolve to a single value",
-                 flag_unresolved_title=True, cue_log_by_dir=None):
+def plan_cue_log(
+    album_path: str,
+    album_title: Optional[str],
+    disc_labels: dict[str, str],
+    *,
+    unresolved_reason: str = "the ALBUM tag does not resolve to a single value",
+    flag_unresolved_title: bool = True,
+    cue_log_by_dir: Optional[dict[str, tuple[list[str], list[str]]]] = None,
+) -> CueLogResult:
     """
     Plan the CUE/LOG renames for one album.
 
@@ -84,30 +94,30 @@ def plan_cue_log(album_path, album_title, disc_labels, *,
     pick which one is canonical.
 
     Args:
-        album_path (str): Path to the album folder.
-        album_title (str or None): the album's single resolved ALBUM value
+        album_path: Path to the album folder.
+        album_title: the album's single resolved ALBUM value
             (already whitespace-clean), or None when it cannot be
             resolved.
-        disc_labels (dict): {current_disc_subfolder_name: "Disc N"} for
+        disc_labels: {current_disc_subfolder_name: "Disc N"} for
             every disc folder of the album; empty for a single-disc album.
             The key locates the folder on disk; the value is the name to
             put in the CUE/LOG filename (so a disc folder that is itself
             about to be renamed still gets the right CUE name, and the
             folder rename carries it).
-        unresolved_reason (str): reason text when album_title is None
+        unresolved_reason: reason text when album_title is None
             (classical passes its own "conflicting Album titles ..." etc).
-        flag_unresolved_title (bool): when True (classical), a single
+        flag_unresolved_title: when True (classical), a single
             CUE/LOG in a folder is flagged if album_title is None. When
             False (popular), that case is silent -- the missing/mixed
             ALBUM tag is already flagged elsewhere on the album's row --
             but a multi-file folder is still flagged.
-        cue_log_by_dir (dict or None): {dirpath: (cue_names, log_names)}
+        cue_log_by_dir: {dirpath: (cue_names, log_names)}
             from utils.scan_album_tree, when the caller already walked the
             tree. None falls back to a fresh find_cue_log_files listing
             per location.
 
     Returns:
-        CueLogResult
+        The flags, renames, and already-correct files for the album.
     """
     result = CueLogResult()
 
@@ -150,15 +160,18 @@ def plan_cue_log(album_path, album_title, disc_labels, *,
 ### Apply
 ################################################################################
 
-def apply_cue_log(renames):
+def apply_cue_log(renames: list[tuple[str, str, str]]) -> list[str]:
     """
     Apply CueLogResult.renames on disk. Each entry is
     (directory, old_name, new_name); the rename is done with
     utils.rename_within, so a target that already exists as a different
     file is reported, not overwritten.
 
+    Args:
+        renames: (directory, old_name, new_name) per file to rename.
+
     Returns:
-        list: error message strings (empty on full success).
+        Error message strings (empty on full success).
     """
     errors = []
     for directory, old_name, new_name in renames:

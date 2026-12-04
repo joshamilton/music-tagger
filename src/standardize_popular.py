@@ -36,14 +36,26 @@
 ###              is never touched); ARTIST/ALBUMARTIST are sorted
 ###              alphabetically as a semicolon-delimited list (no "Last,
 ###              First" reordering -- that stays manual, via the bulk-retag
-###              CSV); and the naming-only rename to the derived
+###              CSV); every track file is renamed to "<TRACKNUMBER> -
+###              <TITLE>.<ext>" to match its tags; and the naming-only rename to the derived
 ###              "[earliest DATE] ALBUM" is applied (no genre/grouping/
-###              artist problem at all). Also writes the same four bulk-
+###              artist problem at all; an album outside the standard
+###              layout is renamed too, since its name does not depend on
+###              where it sits). Also writes the same four bulk-
 ###              retag companion CSVs (Genre/Artist/Album/Title) a dry-run
 ###              writes. Everything else (genre moves, artist-shape retags,
 ###              Grouping renames, a rename combined with a genre move,
 ###              anything flagged) still goes through --dry-run then
 ###              --file-list.
+###
+### Both copies of the popular library are handled (--library-format
+### lossless or lossy): album discovery, the one walk per album, and every
+### tag read and write work on the copy's own audio files (FLAC or MP3,
+### opened through audio_backend.open_audio). An MP3 whose tag is not
+### ID3v2.4, or that still has an ID3v1 tag, is counted in the log by
+### --dry-run and rewritten as ID3v2.4 by a live run. With lossy, the
+### CUE/LOG rules do nothing: those files are not allowed there, and
+### cleanup deletes them.
 ###
 ### Convention for this and future --check-style work: one walk per album
 ### (collect_album_tracks), not one walk per tag a check needs -- add to
@@ -57,16 +69,20 @@
 ### Import packages
 ################################################################################
 
+import argparse
 import logging
 import os
 import re
+import shutil
 from collections import Counter
+from typing import Any, Optional, Sequence
 
-from mutagen.flac import FLAC
 from tqdm import tqdm
 
+from audio_backend import AudioFile, id3_tag_problem, open_audio
 from cue_log import apply_cue_log, plan_cue_log
 from disc_track import (
+    DiscTrackPlan,
     analyze_disc_track,
     apply_disc_folder_renames,
     apply_subfolder_deletions,
@@ -75,11 +91,17 @@ from disc_track import (
     stage_disc_number,
     stage_track_number,
 )
-from popular import decompose_popular_track_path, library_scope_depth, resolve_library_root
+from popular import PopularPath, decompose_popular_track_path, library_scope_depth, resolve_library_root
 import retag
 from retag import RetagGroup, RetagKind
-from schema import get_schema
-from standardize import SHARED_FIELDNAMES, read_report_file_list, resolve_album_list, write_report_csv
+from schema import LibraryFormat, LibrarySchema, get_schema, resolve_library_format
+from standardize import (
+    SHARED_FIELDNAMES,
+    read_report_file_list,
+    report_path,
+    resolve_album_list,
+    write_report_csv,
+)
 from tag_normalize import (
     collapse_multivalue_tags,
     split_and_alphabetize,
@@ -89,22 +111,48 @@ from tag_normalize import (
 )
 from utils import (
     ALBUM_MILESTONE_INTERVAL,
+    EXCLUDED_DIR_NAMES,
+    MAX_TRACK_NAME_BYTES,
+    build_safe_filename,
+    shortened_track_file_name as utils_shortened_track_file_name,
     earliest_year,
+    filenames_match,
     filter_excluded_dirs,
     find_album_folders,
     get_all_tag_values,
     get_tag,
     has_untrimmed_whitespace,
     map_albums,
+    nfc_values,
     normalize_nfc,
     prune_excluded_dirs,
+    real_path,
     rename_case_only,
+    rename_within,
     same_fs_object,
     sanitize_path_component,
     scan_album_tree,
+    trim_whitespace,
 )
 
 logger = logging.getLogger(__name__)
+
+################################################################################
+### Type aliases
+################################################################################
+
+# One report row: every column is a string.
+Row = dict[str, str]
+
+# One track's tags, as collect_album_tracks builds them (string tag values
+# plus 'disc_folder', 'file_basename', 'full_path', and optionally 'audio').
+TrackTags = dict[str, Any]
+
+# scan_album_tree's (subfolders, cue_log_by_dir), for one album.
+AlbumScan = tuple[dict[str, bool], dict[str, tuple[list[str], list[str]]]]
+
+# (earliest DATE, mapped ALBUM) for one album.
+AlbumKey = tuple[str, str]
 
 ################################################################################
 ### Constants
@@ -137,6 +185,7 @@ POPULAR_FIELDNAMES = SHARED_FIELDNAMES + POPULAR_EXTRA_FIELDNAMES
 # opposed to one of the bulk-retag companion CSVs).
 REPORT_REQUIRED_COLS = {'path', 'type', 'status'}
 
+
 # Every popular tag except DISCNUMBER/TRACKNUMBER -- disc_track.py already
 # checks those two for whitespace on its own.
 _POPULAR_SCHEMA_TAGS = get_schema('popular').allowed_tags
@@ -167,12 +216,17 @@ POPULAR_RETAG_KINDS = (
 )
 
 
-def _empty_popular_row():
-    """A blank report row with every POPULAR_FIELDNAMES key set to ''."""
+def _empty_popular_row() -> Row:
+    """
+    A blank report row with every POPULAR_FIELDNAMES key set to ''.
+
+    Returns:
+        The blank row.
+    """
     return {key: '' for key in POPULAR_FIELDNAMES}
 
 
-def map_album_colons(text):
+def map_album_colons(text: str) -> str:
     """
     Map the ASCII colon and path separators for a popular album folder
     name (alias for utils.sanitize_path_component).
@@ -184,6 +238,12 @@ def map_album_colons(text):
     uses ':' only in folder names, not in ALBUM tags, so the derived name
     never needs it -- a folder that still carries ':' simply fails the
     match and is flagged.
+
+    Args:
+        text: An ALBUM tag value.
+
+    Returns:
+        The value, safe to use in a folder name.
     """
     return sanitize_path_component(text)
 
@@ -195,22 +255,23 @@ def map_album_colons(text):
 # folder is actually 'ACDC' (U+F022 standing in for '/'), and a name
 # ending in '.' (like 'H.E.R.') is stored with a trailing U+F029 standing
 # in for that '.', since a trailing dot isn't legal on Windows/SMB either.
+# A trailing space is stored as U+F028 the same way.
 # Maps every catia placeholder back to the real character it stands for.
 _CATIA_PLACEHOLDERS = {
-    '': '"',
-    '': '*',
-    '': '/',
-    '': '<',
-    '': '>',
-    '': ':',
-    '': '?',
-    '': '\\',
-    '': '|',
-    '': '.',
+    '': '"', # U+F020
+    '': '*', # U+F021
+    '': '/', # U+F022
+    '': '<', # U+F023
+    '': '>', # U+F024
+    '': ':', # U+F025
+    '': '?', # U+F026
+    '': '\\', # U+F027
+    '': ' ', # U+F028
+    '': '.', # U+F029
 }
 
 
-def canonical_artist_name(name):
+def canonical_artist_name(name: str) -> str:
     """
     Fold an Artist folder name and an ARTIST / ALBUMARTIST tag value to one
     form so a folder name can be compared to a tag.
@@ -229,30 +290,59 @@ def canonical_artist_name(name):
         carrying one of those is created from a Mac client over SMB. Every
         placeholder is mapped back to its real character here too, so e.g.
         the on-disk 'ACDC' folder matches the tag 'AC/DC'.
+
+    Args:
+        name: An Artist folder name or an ARTIST/ALBUMARTIST tag value.
+
+    Returns:
+        The name with every workaround character mapped back.
     """
     for placeholder, real_char in _CATIA_PLACEHOLDERS.items():
         name = name.replace(placeholder, real_char)
     return name.replace(':', '/').replace('\\', '/')
 
 
-def is_compound_album_basename(basename):
-    """True when an album folder name carries more than one "[YYYY]" bracket."""
+def is_compound_album_basename(basename: str) -> bool:
+    """
+    True when an album folder name carries more than one "[YYYY]" bracket.
+
+    Args:
+        basename: An album folder name.
+
+    Returns:
+        Whether the name chains two dated releases.
+    """
     return len(_ALBUM_YEAR_BRACKET_RE.findall(basename)) > 1
 
 
-def is_four_digit_year(value):
+def is_four_digit_year(value: Optional[str]) -> bool:
     """
     True if value, once trimmed, is exactly four digits and nothing else.
 
     A DATE tag like '1975-03-01' or '19750301' is not a four-digit year
     even though utils.earliest_year could extract one from it -- see
     check_album_naming.
+
+    Args:
+        value: A DATE tag value.
+
+    Returns:
+        Whether value is a plain four-digit year.
     """
     return bool(value) and bool(DATE_YEAR_RE.fullmatch(value.strip()))
 
 
-def _path_is_under(path, ancestor):
-    """True if path is ancestor itself or lies somewhere underneath it."""
+def _path_is_under(path: str, ancestor: str) -> bool:
+    """
+    True if path is ancestor itself or lies somewhere underneath it.
+
+    Args:
+        path: The path to test.
+        ancestor: The folder it might sit under.
+
+    Returns:
+        Whether path is ancestor or inside it.
+    """
     path = os.path.abspath(path)
     ancestor = os.path.abspath(ancestor)
     return path == ancestor or path.startswith(ancestor + os.sep)
@@ -261,7 +351,7 @@ def _path_is_under(path, ancestor):
 ### Genre-folder rows (structural, exploded to one row per album)
 ################################################################################
 
-def _listdir_dirs_nfc(path):
+def _listdir_dirs_nfc(path: str) -> list[str]:
     """
     Sorted, NFC-normalized names of the immediate subdirectories of path.
 
@@ -277,8 +367,20 @@ def _listdir_dirs_nfc(path):
         return []
 
 
-def _bad_genre_folders_under(super_genre_path, super_genre, schema):
-    """(path, reason) for a Super-Genre's children that aren't an allowed Genre."""
+def _bad_genre_folders_under(
+    super_genre_path: str, super_genre: str, schema: LibrarySchema
+) -> list[tuple[str, str]]:
+    """
+    (path, reason) for a Super-Genre's children that aren't an allowed Genre.
+
+    Args:
+        super_genre_path: The Super-Genre folder.
+        super_genre: Its name.
+        schema: The popular schema.
+
+    Returns:
+        (path, reason) per disallowed Genre folder.
+    """
     allowed = schema.genres.get(super_genre, frozenset())
     results = []
     for genre_folder in _listdir_dirs_nfc(super_genre_path):
@@ -291,7 +393,9 @@ def _bad_genre_folders_under(super_genre_path, super_genre, schema):
     return results
 
 
-def _bad_genre_folders(scan_dir, root_dir, schema):
+def _bad_genre_folders(
+    scan_dir: str, root_dir: str, schema: LibrarySchema
+) -> list[tuple[str, str]]:
     """
     (path, reason) pairs for every structurally wrong folder visible from
     scan_dir: a top-level folder that isn't one of the ten Super-Genres, or
@@ -299,6 +403,14 @@ def _bad_genre_folders(scan_dir, root_dir, schema):
     Scoped the same way find_genre_folder_problems always was: full check
     at the library root, narrower one level in, nothing structural to say
     two levels in or deeper.
+
+    Args:
+        scan_dir: The directory being checked (--dir).
+        root_dir: The library root.
+        schema: The popular schema.
+
+    Returns:
+        (path, reason) per wrong folder.
     """
     depth = library_scope_depth(scan_dir, root_dir)
     if depth == 0:
@@ -316,7 +428,9 @@ def _bad_genre_folders(scan_dir, root_dir, schema):
     return []
 
 
-def find_genre_folder_problems(albums, scan_dir, root_dir, schema):
+def find_genre_folder_problems(
+    albums: Sequence[str], scan_dir: str, root_dir: str, schema: LibrarySchema
+) -> list[Row]:
     """
     Flag every album whose folder sits under a structurally wrong Super-
     Genre or Genre folder -- one row per album, not one per bad folder,
@@ -327,13 +441,13 @@ def find_genre_folder_problems(albums, scan_dir, root_dir, schema):
     under it has moved out.
 
     Args:
-        albums (list): Album folder paths already discovered this run.
-        scan_dir (str): The directory being checked (--dir).
-        root_dir (str): The library root (see resolve_library_root).
-        schema (LibrarySchema): The popular schema (needs super_genres, genres).
+        albums: Album folder paths already discovered this run.
+        scan_dir: The directory being checked (--dir).
+        root_dir: The library root (see resolve_library_root).
+        schema: The popular schema (needs super_genres, genres).
 
     Returns:
-        list: Report row dicts, type 'genre-folder', one per affected album.
+        Report row dicts, type 'genre-folder', one per affected album.
     """
     bad_folders = _bad_genre_folders(scan_dir, root_dir, schema)
     if not bad_folders:
@@ -354,7 +468,7 @@ def find_genre_folder_problems(albums, scan_dir, root_dir, schema):
 ### Grouping-folder rows (structural, exploded to one row per album)
 ################################################################################
 
-def find_disallowed_groupings(albums, root_dir, schema):
+def find_disallowed_groupings(albums: Sequence[str], root_dir: str, schema: LibrarySchema) -> list[Row]:
     """
     Flag every album whose Grouping folder (whatever sits between Artist
     and the album) is not in schema.allowed_groupings -- one row per
@@ -367,12 +481,12 @@ def find_disallowed_groupings(albums, root_dir, schema):
     new_grouping (or new_path directly) by hand before applying.
 
     Args:
-        albums (list): Album folder paths (from find_album_folders).
-        root_dir (str): The library root (see resolve_library_root).
-        schema (LibrarySchema): The popular schema (needs allowed_groupings).
+        albums: Album folder paths (from find_album_folders).
+        root_dir: The library root (see resolve_library_root).
+        schema: The popular schema (needs allowed_groupings).
 
     Returns:
-        list: Report row dicts, type 'grouping-folder', one per affected album.
+        Report row dicts, type 'grouping-folder', one per affected album.
     """
     rows = []
     for album_path in albums:
@@ -400,29 +514,32 @@ def find_disallowed_groupings(albums, root_dir, schema):
 ### Album rows
 ################################################################################
 
-def collect_album_tracks(album_path, keep_audio=False):
+def collect_album_tracks(
+    album_path: str, library_format: LibraryFormat, keep_audio: bool = False
+) -> tuple[Optional[str], list[TrackTags], AlbumScan]:
     """
-    Walk album_path once, opening every FLAC directly under it (and under
-    its disc folders).
+    Walk album_path once, opening every audio file of the library's format
+    (FLAC or MP3) directly under it (and under its disc folders).
 
     keep_audio: a live run passes True so each track record also carries
-    the open mutagen FLAC ('audio' key) -- process_album_live then applies
-    its tag edits to that same object instead of reopening every file. The
-    dry-run leaves it False.
+    the open file ('audio' key: a mutagen FLAC or an MP3Audio) --
+    process_album_live then applies its tag edits to that same object
+    instead of reopening every file. The dry-run leaves it False.
 
     Args:
-        album_path (str): Path to the album directory.
+        album_path: Path to the album directory.
+        library_format: The copy of the library being standardized.
 
     Returns:
-        tuple: (sample_path, track_tags, scan).
-            sample_path (str or None): Path of the first FLAC found (by walk
-                order, sorted by name within each directory); None if the
-                album has no FLAC files.
+        (sample_path, track_tags, scan).
+            sample_path (str or None): Path of the first audio file found
+                (by walk order, sorted by name within each directory);
+                None if the album has no audio files of this format.
             scan (tuple): (subfolders, cue_log_by_dir) -- the folder's
                 subfolder keep-map and per-dir CUE/LOG listing from the
                 same walk, for build_disc_track_input / plan_cue_log.
-            track_tags (list): One dict per FLAC that could be opened, in
-                walk order, each with keys:
+            track_tags (list): One dict per audio file that could be
+                opened, in walk order, each with keys:
                   'genre'        - GENRE value, or '' if missing
                   'artist'       - every ARTIST value, '; '-joined, or ''
                   'album_artist' - every ALBUMARTIST value, '; '-joined, or
@@ -435,21 +552,25 @@ def collect_album_tracks(album_path, keep_audio=False):
                   'disc_folder'  - name of the immediate folder the track
                                    sits in, relative to the album folder,
                                    or None when directly in the album folder
-                  'file_basename'- the FLAC's own filename
-                  'full_path'    - absolute path to the FLAC
+                  'file_basename'- the track file's own filename
+                  'full_path'    - absolute path to the track file
+                  'id3_problem'  - for an MP3 whose tag is not ID3v2.4
+                                   or that has an ID3v1 tag, why
+                                   (audio_backend.id3_tag_problem); else
+                                   None
                 A file that fails to open is skipped, not included.
     """
-    flac_files, subfolders, cue_log_by_dir = scan_album_tree(album_path)
+    audio_files, subfolders, cue_log_by_dir = scan_album_tree(album_path, library_format)
     scan = (subfolders, cue_log_by_dir)
 
     sample_path = None
     track_tags = []
-    for dirpath, name in flac_files:
+    for dirpath, name in audio_files:
         path = os.path.join(dirpath, name)
         if sample_path is None:
             sample_path = path
         try:
-            audio = FLAC(path)
+            audio = open_audio(path)
         except Exception:
             continue
         rel = os.path.relpath(dirpath, album_path)
@@ -466,6 +587,7 @@ def collect_album_tracks(album_path, keep_audio=False):
             'disc_folder': disc_folder,
             'file_basename': name,
             'full_path': path,
+            'id3_problem': id3_tag_problem(audio),
         }
         if keep_audio:
             record['audio'] = audio
@@ -473,7 +595,13 @@ def collect_album_tracks(album_path, keep_audio=False):
     return sample_path, track_tags, scan
 
 
-def new_album_path(root_dir, popular_path, new_super_genre, new_genre_folder, basename=None):
+def new_album_path(
+    root_dir: str,
+    popular_path: PopularPath,
+    new_super_genre: str,
+    new_genre_folder: str,
+    basename: Optional[str] = None,
+) -> str:
     """
     Target path for a planned move: same artist and grouping, correct
     Super-Genre/Genre.
@@ -490,7 +618,9 @@ def new_album_path(root_dir, popular_path, new_super_genre, new_genre_folder, ba
     return os.path.join(*parts)
 
 
-def check_album_artist(popular_path, track_tags):
+def check_album_artist(
+    popular_path: PopularPath, track_tags: Sequence[TrackTags]
+) -> tuple[list[str], bool, set[str], str, str]:
     """
     Check one album's ARTIST / ALBUMARTIST tags against its Artist folder.
 
@@ -515,12 +645,12 @@ def check_album_artist(popular_path, track_tags):
     once trimmed.
 
     Args:
-        popular_path (PopularPath): decompose of a track inside the album.
-        track_tags (list): per-track dicts from collect_album_tracks
+        popular_path: decompose of a track inside the album.
+        track_tags: per-track dicts from collect_album_tracks
             (needs 'artist' and 'album_artist').
 
     Returns:
-        tuple: (flag_reasons, non_conforming, effective_values,
+        (flag_reasons, non_conforming, effective_values,
             suggested_artist, suggested_album_artist).
             non_conforming (bool): True if at least one track's identity
                 value (ALBUMARTIST if present, else ARTIST) is not the
@@ -584,7 +714,9 @@ def check_album_artist(popular_path, track_tags):
     return whitespace_reasons + [reason], non_conforming, effective_values, suggested_artist, suggested_album_artist
 
 
-def check_album_naming(popular_path, track_tags):
+def check_album_naming(
+    popular_path: PopularPath, track_tags: Sequence[TrackTags]
+) -> tuple[list[str], Optional[AlbumKey], bool, Optional[str]]:
     """
     Check one album folder against the ALBUM naming rules.
 
@@ -604,16 +736,20 @@ def check_album_naming(popular_path, track_tags):
     value is its own reason. A DATE value must be exactly a four-digit
     year once trimmed (is_four_digit_year).
 
+    The rules need only the folder's own name and the tags, so they apply
+    wherever the album sits, including an album outside the standard
+    Super-Genre/Genre/Artist layout (for example in a Processing folder).
+
     Nothing here is auto-fixed (flag-only layer); the folder is what gets
     flagged, the tags are the source of truth.
 
     Args:
-        popular_path (PopularPath): decompose of a track inside the album.
-        track_tags (list): per-track dicts from collect_album_tracks
+        popular_path: decompose of a track inside the album.
+        track_tags: per-track dicts from collect_album_tracks
             (needs 'album' and 'date').
 
     Returns:
-        tuple: (flag_reasons, album_key, rename_needed, album_value).
+        (flag_reasons, album_key, rename_needed, album_value).
             album_key (tuple or None): (earliest_date, mapped_album) for
                 the cross-album DATE+ALBUM uniqueness check, or None when
                 it cannot be derived.
@@ -624,7 +760,7 @@ def check_album_naming(popular_path, track_tags):
                 value (unmapped), or None when it cannot be resolved --
                 the raw material for a TitleCase preview.
     """
-    if popular_path.artist is None or not track_tags:
+    if not track_tags:
         return [], None, False, None
 
     basename = popular_path.album_basename or ''
@@ -707,7 +843,7 @@ def check_album_naming(popular_path, track_tags):
     return reasons, album_key, not basename_matches, album_value
 
 
-def single_album_value(track_tags):
+def single_album_value(track_tags: Sequence[TrackTags]) -> Optional[str]:
     """
     The album's one ALBUM tag value, or None when it cannot be used as a
     folder/file name: exactly one distinct non-empty value across every
@@ -723,7 +859,12 @@ def single_album_value(track_tags):
     return None if has_untrimmed_whitespace(only) else only
 
 
-def check_cue_log(album_path, track_tags, disc_labels, cue_log_by_dir=None):
+def check_cue_log(
+    album_path: str,
+    track_tags: Sequence[TrackTags],
+    disc_labels: dict[str, str],
+    cue_log_by_dir: Optional[dict[str, tuple[list[str], list[str]]]] = None,
+) -> list[str]:
     """
     CUE/LOG rename reasons for one album's dry-run row (cue_log.plan_cue_log).
 
@@ -733,7 +874,7 @@ def check_cue_log(album_path, track_tags, disc_labels, cue_log_by_dir=None):
     more than one .log), which needs a human whatever the tag says.
 
     Returns:
-        list: '<filename>: <reason>' strings (empty when nothing to flag).
+        '<filename>: <reason>' strings (empty when nothing to flag).
     """
     result = plan_cue_log(
         album_path, single_album_value(track_tags), disc_labels,
@@ -742,22 +883,35 @@ def check_cue_log(album_path, track_tags, disc_labels, cue_log_by_dir=None):
     return result.flag_reasons
 
 
-def classify_album(root_dir, popular_path, genre_values, schema,
-                    artist_reasons=None, suggested_artist='', suggested_album_artist='',
-                    album_reasons=None, album_artist='',
-                    album_tag='', date_tag='', album_value=None, earliest='',
-                    rename_needed=False,
-                    disc_reasons=None, cue_reasons=None,
-                    discnumber_observed='', tracknumber_observed=''):
+def classify_album(
+    root_dir: str,
+    popular_path: PopularPath,
+    genre_values: Sequence[str],
+    schema: LibrarySchema,
+    artist_reasons: Optional[list[str]] = None,
+    suggested_artist: str = '',
+    suggested_album_artist: str = '',
+    album_reasons: Optional[list[str]] = None,
+    album_artist: str = '',
+    album_tag: str = '',
+    date_tag: str = '',
+    album_value: Optional[str] = None,
+    earliest: str = '',
+    rename_needed: bool = False,
+    disc_reasons: Optional[list[str]] = None,
+    cue_reasons: Optional[list[str]] = None,
+    discnumber_observed: str = '',
+    tracknumber_observed: str = '',
+) -> Row:
     """
     Classify one album for the popular report.
 
     Args:
-        root_dir (str): The library root.
-        popular_path (PopularPath): decompose_popular_track_path(album_path, root_dir).
-        genre_values (list): GENRE tag value (or '') per track in the album.
-        schema (LibrarySchema): The popular schema.
-        artist_reasons (list): ARTIST/ALBUMARTIST rule violations from
+        root_dir: The library root.
+        popular_path: decompose_popular_track_path(album_path, root_dir).
+        genre_values: GENRE tag value (or '') per track in the album.
+        schema: The popular schema.
+        artist_reasons: ARTIST/ALBUMARTIST rule violations from
             check_album_artist, merged after the GENRE reasons.
         suggested_artist / suggested_album_artist (str): from
             check_album_artist -- pre-filled into new_artist/
@@ -765,29 +919,31 @@ def classify_album(root_dir, popular_path, genre_values, schema,
             resolves the album, regardless of overall row status, so a
             reviewer has it whether or not something else about the album
             is also flagged.
-        album_reasons (list): ALBUM folder/tag rule violations from
+        album_reasons: ALBUM folder/tag rule violations from
             check_album_naming, merged after the artist reasons. Left out
             of flag_reasons when rename_needed is True (every entry is a
             symptom of the one fixable fact the rename resolves).
-        album_artist (str): the '; '-joined distinct identity values the
+        album_artist: the '; '-joined distinct identity values the
             album's tracks carry, recorded in the 'album_artist' column.
-        album_tag (str): the '; '-joined distinct ALBUM tag values.
-        date_tag (str): the '; '-joined distinct DATE tag values.
-        album_value (str or None): the single resolved ALBUM tag value
+        album_tag: the '; '-joined distinct ALBUM tag values.
+        date_tag: the '; '-joined distinct DATE tag values.
+        album_value: the single resolved ALBUM tag value
             (from check_album_naming), for the new_album TitleCase preview.
-        earliest (str): the derived earliest DATE, for the new_date preview.
-        rename_needed (bool): from check_album_naming -- forces the row to
+        earliest: the derived earliest DATE, for the new_date preview.
+        rename_needed: from check_album_naming -- forces the row to
             'planned' (even when Super-Genre/Genre are already correct)
-            with new_path built from the derived album name.
-        disc_reasons (list): DISCNUMBER / TRACKNUMBER rule violations from
+            with new_path built from the derived album name. For an album
+            outside an artist folder whose only flag is that, the row stays
+            'flagged' but still carries new_path (the rename in place).
+        disc_reasons: DISCNUMBER / TRACKNUMBER rule violations from
             analyze_disc_track, merged after the album reasons. Flag-only.
-        cue_reasons (list): CUE/LOG rename problems from check_cue_log.
+        cue_reasons: CUE/LOG rename problems from check_cue_log.
             Flag-only.
         discnumber_observed / tracknumber_observed (str): '; '-joined
             distinct raw values, recorded for reference.
 
     Returns:
-        dict: Report row (POPULAR_FIELDNAMES), type 'album'.
+        Report row (POPULAR_FIELDNAMES), type 'album'.
     """
     flag_reasons = []
     missing = sum(1 for value in genre_values if not value)
@@ -803,7 +959,7 @@ def classify_album(root_dir, popular_path, genre_values, schema,
         flag_reasons.append(f"GENRE tag '{single_genre}' is not an allowed genre")
 
     if popular_path.artist is None:
-        flag_reasons.append("album is not inside an artist folder")
+        flag_reasons.append(NOT_IN_ARTIST_FOLDER_REASON)
 
     flag_reasons.extend(artist_reasons or [])
     if not rename_needed:
@@ -829,9 +985,16 @@ def classify_album(root_dir, popular_path, genre_values, schema,
         'new_artist': suggested_artist, 'new_album_artist': suggested_album_artist,
     }
 
+    rename_basename = f"[{earliest}] {map_album_colons(album_value)}" if rename_needed else None
     if flag_reasons:
         row['status'] = 'flagged'
         row['flag_reason'] = '; '.join(flag_reasons)
+        # An album outside the standard layout cannot be filed, but its own
+        # folder can still be renamed in place to match its tags. The row
+        # stays flagged (a live run applies this rename; a reviewer can
+        # approve it by setting the status to planned).
+        if rename_basename is not None and flag_reasons == [NOT_IN_ARTIST_FOLDER_REASON]:
+            row['new_path'] = os.path.join(os.path.dirname(popular_path.album_path), rename_basename)
         return row
 
     new_super_genre = schema.genre_to_super_genre[single_genre]
@@ -840,7 +1003,6 @@ def classify_album(root_dir, popular_path, genre_values, schema,
         and genre_folder == single_genre
     )
     status = 'planned' if (not filed_correctly or rename_needed) else 'skipped'
-    rename_basename = f"[{earliest}] {map_album_colons(album_value)}" if rename_needed else None
     row['status'] = status
     row['new_super_genre'] = new_super_genre
     row['new_genre_folder'] = single_genre
@@ -854,11 +1016,29 @@ def classify_album(root_dir, popular_path, genre_values, schema,
 ### Artist-folder rows (one per album whose own identity disagrees)
 ################################################################################
 
-def artist_folder_row(popular_path, root_dir, suggested_artist, suggested_album_artist, flag_reason):
-    """One type='artist-folder' row for an album whose identity disagrees
+def artist_folder_row(
+    popular_path: PopularPath,
+    root_dir: str,
+    suggested_artist: str,
+    suggested_album_artist: str,
+    flag_reason: str,
+) -> Row:
+    """
+    One type='artist-folder' row for an album whose identity disagrees
     with its Artist folder. Carries the same suggested new_artist/
     new_album_artist check_album_artist already worked out, so it applies
-    exactly like a regular 'album' row."""
+    exactly like a regular 'album' row.
+
+    Args:
+        popular_path: decompose of a track inside the album.
+        root_dir: The library root.
+        suggested_artist: Pre-filled new_artist.
+        suggested_album_artist: Pre-filled new_album_artist.
+        flag_reason: Why the row is flagged.
+
+    Returns:
+        The report row.
+    """
     return {
         **_empty_popular_row(),
         'type': 'artist-folder', 'path': popular_path.album_path,
@@ -874,7 +1054,12 @@ def artist_folder_row(popular_path, root_dir, suggested_artist, suggested_album_
 ### Album-collision rows (DATE + ALBUM must be unique per artist)
 ################################################################################
 
-def record_album_key(key_records, artist_identity, popular_path, album_key):
+def record_album_key(
+    key_records: dict[str, dict[AlbumKey, list[dict[str, str]]]],
+    artist_identity: Optional[str],
+    popular_path: PopularPath,
+    album_key: Optional[AlbumKey],
+) -> None:
     """
     Fold one album's derived (DATE, ALBUM) key into key_records, keyed by
     the album's artist identity. Called once per album from
@@ -883,10 +1068,10 @@ def record_album_key(key_records, artist_identity, popular_path, album_key):
     Skips albums with no clean single identity or no derivable album_key.
 
     Args:
-        key_records (dict): artist identity -> {album_key -> [entry dict]}.
-        artist_identity (str or None): the album's single identity value.
-        popular_path (PopularPath): decompose of a track inside the album.
-        album_key (tuple or None): (earliest_date, mapped_album).
+        key_records: artist identity -> {album_key -> [entry dict]}.
+        artist_identity: the album's single identity value.
+        popular_path: decompose of a track inside the album.
+        album_key: (earliest_date, mapped_album).
     """
     if artist_identity is None or album_key is None or popular_path.artist is None:
         return
@@ -898,7 +1083,9 @@ def record_album_key(key_records, artist_identity, popular_path, album_key):
     })
 
 
-def find_album_name_collisions(key_records):
+def find_album_name_collisions(
+    key_records: dict[str, dict[AlbumKey, list[dict[str, str]]]],
+) -> list[Row]:
     """
     Flag every (artist identity, derived "[YYYY] Title") that more than one
     album folder resolves to -- one row per colliding album, each naming
@@ -908,10 +1095,10 @@ def find_album_name_collisions(key_records):
     album row.
 
     Args:
-        key_records (dict): from record_album_key.
+        key_records: from record_album_key.
 
     Returns:
-        list: type 'album-collision' report rows, one per colliding album,
+        type 'album-collision' report rows, one per colliding album,
             sorted by path.
     """
     rows = []
@@ -941,16 +1128,35 @@ def find_album_name_collisions(key_records):
 ### Report
 ################################################################################
 
-def classify_album_from_tags(album_path, popular_path, track_tags, scan, root_dir, schema):
+def classify_album_from_tags(
+    album_path: str,
+    popular_path: PopularPath,
+    track_tags: list[TrackTags],
+    scan: AlbumScan,
+    root_dir: str,
+    schema: LibrarySchema,
+) -> dict[str, Any]:
     """
-    Classify one album from an in-memory list of track tag dicts (no FLAC
-    is opened here). Returns the same bundle _analyze_one_album_for_report
+    Classify one album from an in-memory list of track tag dicts (no audio
+    file is opened here). Returns the same bundle _analyze_one_album_for_report
     returns.
 
     The dry-run passes the tags as read from disk; a live run passes the
     tags after its own tag edits are staged, so every decision here (the
     naming-only rename, the artist-folder row) is made against what the
     album will be once those edits are saved.
+
+    Args:
+        album_path: The album folder.
+        popular_path: decompose of a track inside the album.
+        track_tags: One tag dict per track.
+        scan: The album's (subfolders, cue_log_by_dir) from scan_album_tree.
+        root_dir: The library root.
+        schema: The popular schema.
+
+    Returns:
+        A bundle with keys 'row', 'extra_rows', 'needs_padding',
+        'track_tags', and 'album_key'.
     """
     subfolders, cue_log_by_dir = scan
     genre_values = [track['genre'] for track in track_tags]
@@ -1002,13 +1208,24 @@ def classify_album_from_tags(album_path, popular_path, track_tags, scan, root_di
     }
 
 
-def _analyze_one_album_for_report(album_path, root_dir, schema):
+def _analyze_one_album_for_report(
+    album_path: str, root_dir: str, schema: LibrarySchema, library_format: LibraryFormat
+) -> Optional[dict[str, Any]]:
     """
     Per-album analysis for the popular --dry-run report. Returns a bundle
-    dict, or None when the album has no readable FLAC or cannot be
+    dict, or None when the album has no readable audio file or cannot be
     decomposed. Never raises -- safe to run on a thread pool.
+
+    Args:
+        album_path: The album folder.
+        root_dir: The library root.
+        schema: The popular schema.
+        library_format: The copy of the library being standardized.
+
+    Returns:
+        The bundle classify_album_from_tags returns, or None.
     """
-    sample_path, track_tags, scan = collect_album_tracks(album_path)
+    sample_path, track_tags, scan = collect_album_tracks(album_path, library_format)
     if sample_path is None:
         return None
     popular_path = decompose_popular_track_path(sample_path, root_dir)
@@ -1017,7 +1234,14 @@ def _analyze_one_album_for_report(album_path, root_dir, schema):
     return classify_album_from_tags(album_path, popular_path, track_tags, scan, root_dir, schema)
 
 
-def build_popular_report(scan_dir, root_dir, schema, albums=None, jobs=1):
+def build_popular_report(
+    scan_dir: str,
+    root_dir: str,
+    schema: LibrarySchema,
+    library_format: LibraryFormat,
+    albums: Optional[list[str]] = None,
+    jobs: int = 1,
+) -> tuple[list[Row], dict[str, set[str]]]:
     """
     Build the full popular dry-run report: one row per album (GENRE +
     ARTIST/ALBUMARTIST + ALBUM-naming checks), a genre-folder row per
@@ -1031,23 +1255,30 @@ def build_popular_report(scan_dir, root_dir, schema, albums=None, jobs=1):
     subfolder scopes it to that subtree); every path in the report is
     still resolved relative to root_dir, the true library root.
 
+    Albums whose only problem a live run fixes on its own are counted in
+    the log, not written: unpadded track numbers, track files whose name
+    does not match the TITLE tag, and MP3s whose tag is not
+    ID3v2.4 or that have an ID3v1 tag.
+
     Args:
-        scan_dir (str): The directory being checked (--dir).
-        root_dir (str): The library root (see resolve_library_root).
-        schema (LibrarySchema): The popular schema.
-        albums (list or None): Pre-resolved album folder paths to check,
-            skipping the walk over scan_dir (e.g. from a --scope-file).
+        scan_dir: The directory being checked (--dir).
+        root_dir: The library root (see resolve_library_root).
+        schema: The popular schema.
+        library_format: The copy of the library being standardized.
+        albums: Pre-resolved album folder paths to check, skipping the
+            walk over scan_dir (e.g. from a --scope-file).
+        jobs: Worker threads.
 
     Returns:
-        tuple: (rows, uniques) -- report row dicts, and the bulk-retag
-            distinct-value sets (see retag.empty_unique_sets).
+        (rows, uniques) -- report row dicts, and the bulk-retag
+        distinct-value sets (see retag.empty_unique_sets).
     """
     if albums is None:
-        albums = find_album_folders(scan_dir)
+        albums = find_album_folders(scan_dir, library_format.audio_extension)
     logger.info(f"Found {len(albums)} album(s); reading their tags...")
 
     results = map_albums(
-        albums, lambda album: _analyze_one_album_for_report(album, root_dir, schema),
+        albums, lambda album: _analyze_one_album_for_report(album, root_dir, schema, library_format),
         jobs=jobs, desc="Checking albums", milestone_every=ALBUM_MILESTONE_INTERVAL,
         milestone_logger=logger,
     )
@@ -1056,6 +1287,11 @@ def build_popular_report(scan_dir, root_dir, schema, albums=None, jobs=1):
     key_records = {}
     uniques = retag.empty_unique_sets(POPULAR_RETAG_KINDS)
     padding_count = 0
+    misnamed_album_count = 0
+    misnamed_track_count = 0
+    id3_album_count = 0
+    id3_track_count = 0
+    cut_name_count = 0
     for bundle in results:
         if bundle is None:
             continue
@@ -1063,8 +1299,21 @@ def build_popular_report(scan_dir, root_dir, schema, albums=None, jobs=1):
         rows.extend(bundle['extra_rows'])
         if bundle['needs_padding']:
             padding_count += 1
+        misnamed_tracks = sum(
+            1 for track in bundle['track_tags']
+            if track['title'] and not track_file_name_matches_title(track['file_basename'], track['title'])
+        )
+        if misnamed_tracks:
+            misnamed_album_count += 1
+            misnamed_track_count += misnamed_tracks
+        id3_tracks = sum(1 for track in bundle['track_tags'] if track.get('id3_problem'))
+        if id3_tracks:
+            id3_album_count += 1
+            id3_track_count += id3_tracks
         for track in bundle['track_tags']:
             retag.add_track_to_uniques(track, uniques, POPULAR_RETAG_KINDS)
+            if track['title'] and shortened_track_file_name(track['file_basename'], track['title']):
+                cut_name_count += 1
         artist_identity, key_popular_path, album_key = bundle['album_key']
         record_album_key(key_records, artist_identity, key_popular_path, album_key)
 
@@ -1072,6 +1321,23 @@ def build_popular_report(scan_dir, root_dir, schema, albums=None, jobs=1):
         logger.info(
             f"{padding_count} album(s) have unpadded track numbers -- not written to "
             f"the report (a live run pads them; other problems, if any, still are)."
+        )
+    if misnamed_album_count:
+        logger.info(
+            f"{misnamed_album_count} album(s) have {misnamed_track_count} track file(s) whose "
+            f"name does not match the TITLE tag -- not written to the report (a live run "
+            f"renames them)."
+        )
+    if cut_name_count:
+        logger.info(
+            f"{cut_name_count} track file name(s) have a title too long for a file name -- "
+            f"not written to the report (a live run cuts them)."
+        )
+    if id3_album_count:
+        logger.info(
+            f"{id3_album_count} album(s) have {id3_track_count} MP3(s) whose tag is not "
+            f"ID3v2.4, or that have an ID3v1 tag -- not written to the report (a live "
+            f"run rewrites them as ID3v2.4)."
         )
 
     rows.extend(find_genre_folder_problems(albums, scan_dir, root_dir, schema))
@@ -1085,10 +1351,11 @@ def build_popular_report(scan_dir, root_dir, schema, albums=None, jobs=1):
 ################################################################################
 
 
-def cleanup_empty_ancestors(start_dir, root_dir):
+def cleanup_empty_ancestors(start_dir: str, root_dir: str) -> None:
     """
     Walk upward from start_dir, removing a folder that is empty (a lone
-    .DS_Store counts as empty: delete the file, then the directory), until
+    .DS_Store counts as empty: delete the file, then the directory; Synology's
+    @eaDir folders are deleted along with it), until
     hitting a non-empty folder, root_dir itself, or a Super-Genre-level
     folder (library_scope_depth <= 1) -- a Super-Genre folder is never
     removed, even when empty.
@@ -1100,8 +1367,8 @@ def cleanup_empty_ancestors(start_dir, root_dir):
     moved elsewhere.
 
     Args:
-        start_dir (str): Folder to start checking from.
-        root_dir (str): The library root (see resolve_library_root).
+        start_dir: Folder to start checking from.
+        root_dir: The library root (see resolve_library_root).
     """
     current = os.path.abspath(start_dir)
     root_dir = os.path.abspath(root_dir)
@@ -1123,13 +1390,16 @@ def cleanup_empty_ancestors(start_dir, root_dir):
                 return
         parent = os.path.dirname(current)
         try:
+            for name in os.listdir(current):
+                if name in EXCLUDED_DIR_NAMES:
+                    shutil.rmtree(os.path.join(current, name))
             os.rmdir(current)
         except OSError:
             return
         current = parent
 
 
-def apply_genre_move(row, root_dir):
+def apply_genre_move(row: dict[str, str], root_dir: str) -> list[str]:
     """
     Apply one planned row carrying new_path: move row['path'] to
     row['new_path'], creating the destination's parent chain, then clean
@@ -1143,14 +1413,17 @@ def apply_genre_move(row, root_dir):
     utils.rename_case_only instead.
 
     Args:
-        row (dict): A planned row (needs path, new_path).
-        root_dir (str): The library root, passed through to
+        row: A planned row (needs path, new_path).
+        root_dir: The library root, passed through to
             cleanup_empty_ancestors as its Super-Genre boundary.
 
     Returns:
-        list: Error messages (empty on full success).
+        Error messages (empty on full success).
     """
-    src = row['path']
+    # real_path: a path from a report CSV, or built from tag text, is NFC; the
+    # mount may list the entry as NFD (macOS over SMB). Resolve both ends
+    # before testing them, so a source is found and a collision is seen.
+    src = real_path(row['path']) or row['path']
     dest = row.get('new_path') or ''
     if not dest:
         return [f"{src}: no new_path to apply"]
@@ -1159,8 +1432,9 @@ def apply_genre_move(row, root_dir):
     if os.path.abspath(src) == os.path.abspath(dest):
         return []
 
-    if os.path.exists(dest):
-        if not same_fs_object(src, dest):
+    existing_dest = real_path(dest)
+    if existing_dest is not None:
+        if not same_fs_object(src, existing_dest):
             return [f"destination already exists: {dest}"]
         errors = rename_case_only(src, dest)
     else:
@@ -1176,7 +1450,7 @@ def apply_genre_move(row, root_dir):
     return errors
 
 
-def apply_grouping_rename(row, root_dir, schema):
+def apply_grouping_rename(row: dict[str, str], root_dir: str, schema: LibrarySchema) -> list[str]:
     """
     Apply one planned 'grouping-folder' row: move this one album (row['path'])
     out from under its disallowed Grouping folder into new_grouping (or
@@ -1186,15 +1460,15 @@ def apply_grouping_rename(row, root_dir, schema):
     removes the now-empty Grouping folder on its own.
 
     Args:
-        row (dict): A planned type='grouping-folder' row (needs path,
+        row: A planned type='grouping-folder' row (needs path,
             super_genre, genre_folder, artist, and new_grouping and/or
             new_path).
-        root_dir (str): The library root.
-        schema (LibrarySchema): The popular schema, to reject a
+        root_dir: The library root.
+        schema: The popular schema, to reject a
             new_grouping that isn't on the allowed list.
 
     Returns:
-        list: Error messages (empty on full success).
+        Error messages (empty on full success).
     """
     new_grouping = (row.get('new_grouping') or '').strip()
     new_path = (row.get('new_path') or '').strip()
@@ -1208,10 +1482,11 @@ def apply_grouping_rename(row, root_dir, schema):
     return apply_genre_move({'path': row['path'], 'new_path': new_path}, root_dir)
 
 
-def apply_artist_retag(row, root_dir):
+def apply_artist_retag(row: dict[str, str], root_dir: str, library_format: LibraryFormat) -> list[str]:
     """
     Apply one planned row that carries new_artist or new_album_artist:
-    rewrite ARTIST / ALBUMARTIST on every FLAC under row['path'] in place
+    rewrite ARTIST / ALBUMARTIST on every audio file of the library's
+    format (FLAC or MP3) under row['path'] in place
     (including Disc N folders). Never moves or renames anything; a tag
     edit does not change the audio checksum, so catalog rows survive.
 
@@ -1223,15 +1498,16 @@ def apply_artist_retag(row, root_dir):
     - both set, or neither -> error, nothing written.
 
     Args:
-        row (dict): A planned row with new_artist or new_album_artist
+        row: A planned row with new_artist or new_album_artist
             (and no new_path).
-        root_dir (str): Unused; kept for signature parity with
+        root_dir: Unused; kept for signature parity with
             apply_genre_move.
+        library_format: The copy of the library being standardized.
 
     Returns:
-        list: Error messages (empty on full success).
+        Error messages (empty on full success).
     """
-    src = row['path']
+    src = real_path(row['path']) or row['path']
     new_artist = (row.get('new_artist') or '').strip()
     new_album_artist = (row.get('new_album_artist') or '').strip()
 
@@ -1243,22 +1519,22 @@ def apply_artist_retag(row, root_dir):
         return [f"missing source: {src}"]
 
     if new_artist:
-        artist_values = [normalize_nfc(part.strip()) for part in new_artist.split(';') if part.strip()]
+        artist_values = [normalize_nfc(trim_whitespace(part)) for part in new_artist.split(';') if part.strip()]
     else:
         album_artist_value = normalize_nfc(new_album_artist)
 
-    flac_paths = []
+    audio_paths = []
     for dirpath, dirnames, filenames in os.walk(src):
         prune_excluded_dirs(dirnames)
         for name in filenames:
-            if name.lower().endswith('.flac'):
-                flac_paths.append(os.path.join(dirpath, name))
-    flac_paths.sort()
+            if name.lower().endswith(library_format.audio_extension):
+                audio_paths.append(os.path.join(dirpath, name))
+    audio_paths.sort()
     errors = []
     changed = 0
-    for index, path in enumerate(tqdm(flac_paths, desc="Retagging artist", unit="file"), start=1):
+    for index, path in enumerate(tqdm(audio_paths, desc="Retagging artist", unit="file"), start=1):
         try:
-            audio = FLAC(path)
+            audio = open_audio(path)
         except Exception as e:
             errors.append(f"{path}: failed to open ({e})")
             continue
@@ -1295,15 +1571,94 @@ def apply_artist_retag(row, root_dir):
             errors.append(f"{path}: failed to write ({e})")
         if index % ALBUM_MILESTONE_INTERVAL == 0:
             logger.info(
-                f"Retagged {index} of {len(flac_paths)} file(s) under {src} "
+                f"Retagged {index} of {len(audio_paths)} file(s) under {src} "
                 f"({changed} changed, {len(errors)} error(s))..."
             )
     return errors
 
 
-def _stage_titlecase(audio, schema):
+# The flag reason for an album that sits outside the Super-Genre/Genre/Artist
+# layout. classify_album and run_live both test for it by exact text.
+NOT_IN_ARTIST_FOLDER_REASON = "album is not inside an artist folder"
+
+# A track file name that leads with its number: "07 - Title.flac".
+_NUMBERED_FILE_RE = re.compile(r'^(\d+) - ')
+
+
+def track_file_name_matches_title(file_name: str, title: str) -> bool:
     """
-    Stage TitleCase on an open FLAC's GENRE/ARTIST/ALBUMARTIST/ALBUM/TITLE
+    Check a track file's name against its TITLE tag, ignoring the number.
+
+    The name must be "<digits> - <title>.<ext>", where <title> is the
+    TITLE tag as a live run will leave it (trimmed and TitleCased), made
+    safe for a file name (utils.build_safe_filename). The number is left
+    out of the comparison: padding it is a separate fix that a live run
+    also makes.
+
+    Args:
+        file_name: The track file's own name (no folder).
+        title: The TITLE tag value, as read.
+
+    Returns:
+        True if the name matches. False if it does not, or if it does not
+        start with a number.
+    """
+    match = _NUMBERED_FILE_RE.match(file_name)
+    if not match:
+        return False
+    expected = build_safe_filename(
+        match.group(1), titlecase_value(title.strip()), os.path.splitext(file_name)[1],
+    )
+    return filenames_match(file_name, expected)
+
+
+def shortened_track_file_name(file_name: str, title: str) -> Optional[str]:
+    """
+    Find the new name for a track file whose title is too long for a file name.
+
+    The popular live run builds the name from the TitleCased TITLE tag (see
+    utils.shortened_track_file_name, which does the cut).
+
+    Args:
+        file_name: The track file's own name (no folder).
+        title: The TITLE tag value, as read.
+
+    Returns:
+        The shortened name the live run will give the file, or None when the
+        title fits, the name is already correct, or the name has no leading number.
+    """
+    return utils_shortened_track_file_name(file_name, titlecase_value(title.strip()))
+
+
+def rename_track_to_tags(path: str, number: str, title: str) -> Optional[str]:
+    """
+    Rename a track file to "<number> - <title>.<ext>", built from its
+    (already padded) TRACKNUMBER and its TITLE tag. The extension stays as
+    it is. The title is made safe for a file name by utils.build_safe_filename
+    (illegal characters become '_', and a name too long for the file system
+    is shortened; the tag itself is never changed).
+
+    Args:
+        path: Current path to the track file.
+        number: Zero-padded track number to use as the prefix.
+        title: The track's TITLE tag value.
+
+    Returns:
+        An error message, or None on success / nothing to do.
+    """
+    directory, name = os.path.split(path)
+    extension = os.path.splitext(name)[1]
+    new_name = build_safe_filename(number, title, extension)
+    if (new_name != build_safe_filename(number, title, extension, max_bytes=10 ** 9)
+            and not filenames_match(name, new_name)):
+        logger.info(f"Cut a track file name to {MAX_TRACK_NAME_BYTES} bytes: {path} -> {new_name}")
+    errors = rename_within(directory, name, new_name, is_file=True)
+    return '; '.join(errors) if errors else None
+
+
+def _stage_titlecase(audio: AudioFile, schema: LibrarySchema) -> bool:
+    """
+    Stage TitleCase on an open FLAC's or MP3's GENRE/ARTIST/ALBUMARTIST/ALBUM/TITLE
     tags, in place, without saving:
       - GENRE uses titlecase_or_leave against schema.allowed_genres (an
         already-valid value is never touched).
@@ -1317,7 +1672,7 @@ def _stage_titlecase(audio, schema):
       - ALBUM/TITLE are TitleCased as a single string.
 
     Returns:
-        bool: True if any tag value was changed.
+        True if any tag value was changed.
     """
     if audio.tags is None:
         return False
@@ -1357,22 +1712,31 @@ def _stage_titlecase(audio, schema):
     return changed
 
 
-def process_album_live(album_path, root_dir, schema):
+def process_album_live(
+    album_path: str, root_dir: str, schema: LibrarySchema, library_format: LibraryFormat
+) -> Optional[dict[str, Any]]:
     """
-    Read one album once, then in a single open+save per FLAC apply the
-    whitespace trim (every string tag), TitleCase, ARTIST/ALBUMARTIST
-    sorting, and the disc/track tag edits together, then the folder-level
+    Read one album once, then in a single open+save per audio file apply
+    the whitespace trim (every string tag), TitleCase, ARTIST/ALBUMARTIST
+    sorting, the disc/track tag edits, and, for an MP3, the rewrite of a
+    tag that is not ID3v2.4 together, then the folder-level
     renames (CUE/LOG, subfolder deletions, disc folders). The naming-only
     album rename is still decided by a fresh build_popular_report re-read
     afterward. Never raises.
 
+    Args:
+        album_path: The album folder.
+        root_dir: The library root.
+        schema: The popular schema.
+        library_format: The copy of the library being standardized.
+
     Returns:
-        dict or None: {'errors', 'folder_path', 'non_conforming', 'counts'}
+        {'errors', 'folder_path', 'non_conforming', 'counts'}
             -- folder_path is the album's Artist folder (for the
             Artist-folder-whitespace rename the caller does), or None when
-            the album has no artist folder / no readable FLAC.
+            the album has no artist folder / no readable audio file.
     """
-    sample_path, track_tags, scan = collect_album_tracks(album_path, keep_audio=True)
+    sample_path, track_tags, scan = collect_album_tracks(album_path, library_format, keep_audio=True)
     if sample_path is None:
         return None
     popular_path = decompose_popular_track_path(sample_path, root_dir)
@@ -1388,8 +1752,9 @@ def process_album_live(album_path, root_dir, schema):
     errors = []
     counts = Counter()
     errors.extend(_apply_album_tag_edits(track_tags, plan, tier1_only=plan.blocked, schema=schema))
+    counts['id3_rewritten'] += sum(1 for track in track_tags if track.get('id3_problem'))
 
-    # Refresh the in-memory tags from the (now possibly edited) open FLAC
+    # Refresh the in-memory tags from the (now possibly edited) open audio
     # handles, so every decision below reflects what will actually be on
     # disk once this pass saves, not what was there before it started.
     for track in track_tags:
@@ -1422,18 +1787,21 @@ def process_album_live(album_path, root_dir, schema):
         counts['cue_renamed'] += len(cue_result.renames)
     counts['cue_flagged'] += len(cue_result.flags)
 
-    if plan.disc_folder_renames:
+    # Delete first: a disc folder with no audio must not occupy a name that
+    # the renumbering renames need.
+    if not plan.blocked and plan.subfolder_deletions:
+        errors.extend(apply_subfolder_deletions(album_path, plan))
+        counts['subfolders_deleted'] += len(plan.subfolder_deletions)
+    disc_renames = plan.folder_renames_to_apply()
+    if disc_renames:
         errors.extend(apply_disc_folder_renames(album_path, plan))
-        counts['discs_renamed'] += len(plan.disc_folder_renames)
+        counts['discs_renamed'] += len(disc_renames)
         for old_name, dropped in plan.removed_disc_text:
             logger.warning(
                 f"{album_path}: renamed disc folder '{old_name}', dropped text '{dropped}'"
             )
-    if not plan.blocked and plan.subfolder_deletions:
-        errors.extend(apply_subfolder_deletions(album_path, plan))
-        counts['subfolders_deleted'] += len(plan.subfolder_deletions)
 
-    if plan.pad_targets or plan.tag_targets or plan.disc_folder_renames \
+    if plan.pad_targets or plan.tag_targets or disc_renames \
             or plan.subfolder_deletions or cue_result.renames:
         counts['albums'] += 1
         counts['tracks_padded'] += len(plan.pad_targets)
@@ -1453,17 +1821,34 @@ def process_album_live(album_path, root_dir, schema):
     }
 
 
-def _apply_album_tag_edits(track_tags, plan, tier1_only, schema):
+def _apply_album_tag_edits(
+    track_tags: Sequence[TrackTags],
+    plan: DiscTrackPlan,
+    tier1_only: bool,
+    schema: LibrarySchema,
+) -> list[str]:
     """
-    Apply, to each track's already-open FLAC (from
+    Apply, to each track's already-open FLAC or MP3 (from
     collect_album_tracks(keep_audio=True)): the multi-value collapse
     (every string tag holding more than one raw value, via
     tag_normalize.collapse_multivalue_tags), the whitespace trim (every
     string tag, via tag_normalize.trim_tags), TitleCase and ARTIST/
     ALBUMARTIST sorting (_stage_titlecase), and the disc/track
     pad_targets (always) plus tag_targets (unless tier1_only). Saves once
-    per changed file, and renames the track file to its final
-    TRACKNUMBER. One open per FLAC for the whole live run.
+    per changed file, and renames the track file to
+    "<TRACKNUMBER> - <TITLE>.<ext>" (rename_track_to_tags). An MP3 whose tag is not ID3v2.4, or that has an ID3v1 tag
+    (the record's 'id3_problem'), is saved even with no tag edit, which
+    rewrites it as ID3v2.4 and removes the ID3v1 tag (MP3Audio.save). One
+    open per file for the whole live run.
+
+    Args:
+        track_tags: Track records from collect_album_tracks.
+        plan: The album's disc/track plan.
+        tier1_only: True to apply only the Tier 1 (padding) targets.
+        schema: The popular schema.
+
+    Returns:
+        Error messages (empty on full success).
     """
     targets = {}
     for path, padded in plan.pad_targets.items():
@@ -1479,12 +1864,14 @@ def _apply_album_tag_edits(track_tags, plan, tier1_only, schema):
         audio = track.get('audio')
         if audio is None:
             try:
-                audio = FLAC(path)
+                audio = open_audio(path)
             except Exception as e:
                 errors.append(f"{path}: failed to open ({e})")
                 continue
 
         changed = collapse_multivalue_tags(audio, POPULAR_TRIM_KEYS)
+        if track.get('id3_problem'):
+            changed = True
         if trim_tags(audio, POPULAR_TRIM_KEYS):
             changed = True
         if _stage_titlecase(audio, schema):
@@ -1501,14 +1888,26 @@ def _apply_album_tag_edits(track_tags, plan, tier1_only, schema):
             except Exception as e:
                 errors.append(f"{path}: failed to save ({e})")
                 continue
-        if final_tn:
+        # Name the file after its tags: "<TRACKNUMBER> - <TITLE>.<ext>". The
+        # number is the final padded one, else the tag as it now stands
+        # (when it is a bare number). Without a usable number and title,
+        # only the number prefix of an already-numbered name is fixed.
+        number = final_tn or (get_tag(audio, 'TRACKNUMBER', 'tracknumber') or '').strip()
+        title = get_tag(audio, 'TITLE')
+        if number.isdigit() and title:
+            rename_error = rename_track_to_tags(path, number, title.strip())
+        elif final_tn:
             rename_error = rename_track_file(path, final_tn)
-            if rename_error:
-                errors.append(rename_error)
+        else:
+            rename_error = None
+        if rename_error:
+            errors.append(rename_error)
     return errors
 
 
-def apply_popular_rows(rows, root_dir, schema):
+def apply_popular_rows(
+    rows: list[dict[str, str]], root_dir: str, schema: LibrarySchema, library_format: LibraryFormat
+) -> list[str]:
     """
     Apply planned popular rows in this order: artist retags (in-place tag
     writes), then album moves/renames (folder moves -- a genre move, a
@@ -1523,12 +1922,14 @@ def apply_popular_rows(rows, root_dir, schema):
     new_grouping or new_path).
 
     Args:
-        rows (list): Planned rows from read_report_file_list.
-        root_dir (str): The library root.
-        schema (LibrarySchema): The popular schema.
+        rows: Planned rows from read_report_file_list.
+        root_dir: The library root.
+        schema: The popular schema.
+        library_format: The copy of the library being standardized (for
+            the artist retags).
 
     Returns:
-        list: Error messages (empty on full success).
+        Error messages (empty on full success).
     """
     errors = []
     movable_types = {'album', 'artist-folder', 'album-collision'}
@@ -1553,7 +1954,7 @@ def apply_popular_rows(rows, root_dir, schema):
             errors.append(f"{row['path']}: planned row with nothing to apply")
 
     for index, row in enumerate(tqdm(retag_rows, desc="Applying artist retags", unit="album"), start=1):
-        errors.extend(apply_artist_retag(row, root_dir))
+        errors.extend(apply_artist_retag(row, root_dir, library_format))
         if index % ALBUM_MILESTONE_INTERVAL == 0:
             logger.info(f"Applied {index} of {len(retag_rows)} artist retag(s) so far ({len(errors)} error(s))...")
 
@@ -1578,46 +1979,50 @@ def apply_popular_rows(rows, root_dir, schema):
 ################################################################################
 
 
-def run_dry_run(args):
+def run_dry_run(args: argparse.Namespace) -> None:
     """
     Entry point for `standardize --library-type popular --dry-run`.
 
-    Writes the combined report plus the four bulk-retag companion CSVs
-    (Genre/Artist/Album/Title) to --output-file. Albums that are already
-    filed correctly ('skipped') are counted in the summary but left out of
-    the report.
+    Writes the combined report (standardize.csv) plus the four bulk-retag
+    companion CSVs (standardize_genres.csv, _artists, _albums, _titles) to
+    --output-dir (default: the library root). A track file name that a live
+    run will cut because its title is too long is counted in the log, not
+    written to the report. Albums that are already filed correctly
+    ('skipped') are counted in the summary but left out of the report.
 
     Args:
-        args (argparse.Namespace): Parsed arguments (dir, output_file,
-            scope_file).
+        args: Parsed arguments (dir, library_format; optionally
+            output_dir, scope_file, album_list, album_list_out, jobs).
 
     Raises:
-        ValueError: If --dir/--output-file are missing, or --scope-file
-            doesn't exist.
+        ValueError: If --dir or --library-format is missing, or
+            --scope-file doesn't exist.
     """
     if not args.dir:
         raise ValueError("--dir is required for --mode dry-run.")
-    if not args.output_file:
-        raise ValueError("--output-file is required for --mode dry-run.")
 
     scope_file = getattr(args, 'scope_file', None)
     if scope_file and not os.path.isfile(scope_file):
         raise ValueError(f"--scope-file not found: {scope_file}")
 
     schema = get_schema('popular')
+    library_format = resolve_library_format('popular', getattr(args, 'library_format', None))
     root_dir = resolve_library_root(args.dir, schema)
     if os.path.abspath(args.dir) != root_dir:
         logger.info(f"--dir is inside the library; treating '{root_dir}' as the library root.")
+    output_file = report_path(args, schema)
 
     jobs = getattr(args, 'jobs', 1) or 1
-    albums = resolve_album_list(args)
+    albums = resolve_album_list(args, library_format.audio_extension)
 
-    logger.info(f"Checking {args.dir}...")
-    rows, uniques = build_popular_report(args.dir, root_dir, schema, albums=albums, jobs=jobs)
+    logger.info(f"Checking {args.dir} ({library_format.name})...")
+    rows, uniques = build_popular_report(
+        args.dir, root_dir, schema, library_format, albums=albums, jobs=jobs,
+    )
 
     report_rows = [r for r in rows if r.get('status') != 'skipped']
-    write_report_csv(report_rows, POPULAR_FIELDNAMES, args.output_file)
-    retag.write_unique_tag_lists(uniques, args.output_file, POPULAR_RETAG_KINDS)
+    write_report_csv(report_rows, POPULAR_FIELDNAMES, output_file)
+    retag.write_unique_tag_lists(uniques, output_file, POPULAR_RETAG_KINDS)
 
     album_rows = [r for r in rows if r['type'] == 'album']
     skipped = sum(1 for r in album_rows if r['status'] == 'skipped')
@@ -1625,29 +2030,30 @@ def run_dry_run(args):
     flagged = sum(1 for r in rows if r['status'] == 'flagged')
     collisions = sum(1 for r in rows if r['type'] == 'album-collision')
     logger.info(
-        f"Check complete: {len(report_rows)} row(s) written to {args.output_file} "
+        f"Check complete: {len(report_rows)} row(s) written to {output_file} "
         f"({planned} album(s) planned to move/rename, {flagged} flagged row(s) across all "
         f"row types, of which {collisions} DATE + ALBUM collision(s); "
         f"{skipped} album(s) already filed correctly, not written)."
     )
 
 
-def run_apply(args):
+def run_apply(args: argparse.Namespace) -> None:
     """
     Entry point for `standardize --library-type popular --file-list`.
 
     A --file-list is either the main report (apply every 'planned' row --
     artist retags first, then album moves/renames, then Grouping moves) or
     one of the bulk-retag companion CSVs (remap a tag's value across every
-    FLAC under --dir, then re-run the live pipeline on every touched
-    album).
+    audio file under --dir, then re-run the live pipeline on every touched
+    album, and write what still needs review to standardize.csv in
+    --output-dir).
 
     Args:
-        args (argparse.Namespace): Parsed arguments (dir, output_file,
-            file_list).
+        args: Parsed arguments (dir, file_list, library_format; optionally
+            output_dir, jobs).
 
     Raises:
-        ValueError: If --file-list/--dir are missing.
+        ValueError: If --file-list, --dir, or --library-format is missing.
         RuntimeError: If any planned row failed to apply.
     """
     if not args.file_list:
@@ -1656,6 +2062,7 @@ def run_apply(args):
         raise ValueError("--dir is required so the library root can be resolved.")
 
     schema = get_schema('popular')
+    library_format = resolve_library_format('popular', getattr(args, 'library_format', None))
     root_dir = resolve_library_root(args.dir, schema)
     if os.path.abspath(args.dir) != root_dir:
         logger.info(f"--dir is inside the library; treating '{root_dir}' as the library root.")
@@ -1668,7 +2075,7 @@ def run_apply(args):
         if not rows:
             logger.info("No planned rows to apply.")
             return
-        errors = apply_popular_rows(rows, root_dir, schema)
+        errors = apply_popular_rows(rows, root_dir, schema, library_format)
         if errors:
             for message in errors:
                 logger.error(f"Error: {message}")
@@ -1676,16 +2083,18 @@ def run_apply(args):
         logger.info(f"Applied {len(rows)} planned change(s).")
         return
 
-    if not args.output_file:
-        raise ValueError("--output-file is required when applying a retag map.")
+    output_file = report_path(args, schema)
     mappings = retag.load_retag_mappings(args.file_list, POPULAR_RETAG_KINDS)
     if not mappings:
         logger.info("No retag mappings to apply (empty or unchanged new_* values).")
         return
-    errors, touched_albums = retag.apply_retag_mappings(args.dir, mappings, POPULAR_RETAG_KINDS)
+    errors, touched_albums = retag.apply_retag_mappings(
+        args.dir, mappings, POPULAR_RETAG_KINDS, library_format.audio_extension,
+    )
 
     results = map_albums(
-        sorted(touched_albums), lambda a: process_album_live(a, root_dir, schema), jobs=jobs,
+        sorted(touched_albums), lambda a: process_album_live(a, root_dir, schema, library_format),
+        jobs=jobs,
         desc="Re-standardizing retagged albums", milestone_every=ALBUM_MILESTONE_INTERVAL,
         milestone_logger=logger,
     )
@@ -1693,12 +2102,14 @@ def run_apply(args):
         if bundle is not None:
             errors.extend(bundle['errors'])
 
-    rows, uniques = build_popular_report(args.dir, root_dir, schema, albums=sorted(touched_albums), jobs=jobs)
+    rows, uniques = build_popular_report(
+        args.dir, root_dir, schema, library_format, albums=sorted(touched_albums), jobs=jobs,
+    )
     review_rows = [r for r in rows if r.get('status') != 'skipped']
-    write_report_csv(review_rows, POPULAR_FIELDNAMES, args.output_file)
-    retag.write_unique_tag_lists(uniques, args.output_file, POPULAR_RETAG_KINDS)
+    write_report_csv(review_rows, POPULAR_FIELDNAMES, output_file)
+    retag.write_unique_tag_lists(uniques, output_file, POPULAR_RETAG_KINDS)
     logger.info(
-        f"{len(review_rows)} item(s) need manual review -> {os.path.abspath(args.output_file)}"
+        f"{len(review_rows)} item(s) need manual review -> {os.path.abspath(output_file)}"
     )
 
     if errors:
@@ -1707,7 +2118,7 @@ def run_apply(args):
         raise RuntimeError(f"{len(errors)} popular retag error(s) occurred.")
 
 
-def run_live(args):
+def run_live(args: argparse.Namespace) -> None:
     """
     Entry point for `standardize --library-type popular --dir X` with
     neither --dry-run nor --file-list: a one-pass live rename, mirroring
@@ -1716,10 +2127,12 @@ def run_live(args):
     Two passes over the album list:
 
     1. process_album_live, one per album (on `--jobs` threads): read every
-       FLAC once, then in a single open+save per file trim every string
-       tag, TitleCase GENRE/ARTIST/ALBUMARTIST/ALBUM/TITLE (GENRE only
-       when doing so is what makes it valid), sort ARTIST/ALBUMARTIST
-       alphabetically, and apply the disc/track tag edits. Then the
+       audio file once, then in a single open+save per file trim every
+       string tag, TitleCase GENRE/ARTIST/ALBUMARTIST/ALBUM/TITLE (GENRE
+       only when doing so is what makes it valid), sort ARTIST/ALBUMARTIST
+       alphabetically, apply the disc/track tag edits, rename the track
+       file to "<TRACKNUMBER> - <TITLE>.<ext>", and rewrite an MP3
+       tag that is not ID3v2.4 (or has an ID3v1 tag) as ID3v2.4. Then the
        folder-level renames: CUE/LOG files, disc folders, and deletion of
        an empty non-disc subfolder. After the pool, an Artist folder whose
        only problem across all its albums is leading/trailing whitespace
@@ -1727,7 +2140,11 @@ def run_live(args):
     2. build_popular_report re-reads the (now-clean) tree and decides the
        naming-only album rename: an album whose folder just needs to
        become its derived "[earliest DATE] ALBUM" name, with no genre,
-       grouping, artist, disc/track, or CUE problem at all.
+       grouping, artist, disc/track, or CUE problem at all. An album
+       outside the Super-Genre/Genre/Artist layout (for example in a
+       Processing folder) is renamed the same way when "not inside an
+       artist folder" is its only problem: the name depends on the tags,
+       not on where the album sits.
 
     Everything else a --dry-run would report (genre moves, artist-shape
     retags, Grouping-folder moves, anything flagged, or a rename combined
@@ -1740,35 +2157,41 @@ def run_live(args):
     but a live run has no review step, so it checks for a contested
     destination itself and skips every row that shares one.
 
+    The leftover report is standardize.csv, with its bulk-retag companion
+    CSVs, in --output-dir (default: the library root).
+
     Args:
-        args (argparse.Namespace): Parsed arguments (needs dir and
-            output_file; optional scope_file, album_list, jobs).
+        args: Parsed arguments (needs dir and library_format; optional
+            output_dir, scope_file, album_list, album_list_out, jobs).
 
     Raises:
-        ValueError: If --dir or --output-file is missing, or --scope-file
-            doesn't exist.
+        ValueError: If --dir or --library-format is missing, or
+            --scope-file doesn't exist.
         RuntimeError: If any live change failed to apply.
     """
     if not args.dir:
         raise ValueError("--dir is required.")
-    if not args.output_file:
-        raise ValueError("--output-file is required for a live run.")
 
     scope_file = getattr(args, 'scope_file', None)
     if scope_file and not os.path.isfile(scope_file):
         raise ValueError(f"--scope-file not found: {scope_file}")
 
     schema = get_schema('popular')
+    library_format = resolve_library_format('popular', getattr(args, 'library_format', None))
     root_dir = resolve_library_root(args.dir, schema)
     if os.path.abspath(args.dir) != root_dir:
         logger.info(f"--dir is inside the library; treating '{root_dir}' as the library root.")
+    output_file = report_path(args, schema)
 
     jobs = getattr(args, 'jobs', 1) or 1
-    albums = resolve_album_list(args)
+    albums = resolve_album_list(args, library_format.audio_extension)
 
-    logger.info(f"Trimming/TitleCasing tags, fixing disc/track/CUE under {args.dir}...")
+    logger.info(
+        f"Trimming/TitleCasing tags, fixing disc/track/CUE under {args.dir} "
+        f"({library_format.name})..."
+    )
     results = map_albums(
-        albums, lambda a: process_album_live(a, root_dir, schema), jobs=jobs,
+        albums, lambda a: process_album_live(a, root_dir, schema, library_format), jobs=jobs,
         desc="Standardizing albums", milestone_every=ALBUM_MILESTONE_INTERVAL,
         milestone_logger=logger,
     )
@@ -1800,18 +2223,26 @@ def run_live(args):
         f"{counts['subfolders_deleted']} non-disc subfolder(s) deleted, "
         f"{counts['tag_edits']} DISCNUMBER/renumber edit(s), {counts['cue_renamed']} CUE/LOG "
         f"file(s) renamed ({counts['cue_flagged']} left for review), "
-        f"{counts['blocked']} album(s) left partly fixed (blocked)."
+        f"{counts['blocked']} album(s) left partly fixed (blocked), "
+        f"{counts['id3_rewritten']} MP3 tag(s) rewritten as ID3v2.4."
     )
 
     # Pass 2: re-read the now-clean tree -- a newly-clean/TitleCased ALBUM
     # tag can make a naming-only rename derivable that wasn't a moment ago.
     logger.info(f"Checking {args.dir}...")
-    rows, uniques = build_popular_report(args.dir, root_dir, schema, albums=albums, jobs=jobs)
+    rows, uniques = build_popular_report(
+        args.dir, root_dir, schema, library_format, albums=albums, jobs=jobs,
+    )
 
     live_rows = [
         r for r in rows
-        if r['type'] == 'album' and r['status'] == 'planned' and not r['flag_reason']
-        and r['new_path'] and os.path.dirname(r['new_path']) == os.path.dirname(r['path'])
+        if r['type'] == 'album' and r['new_path']
+        and os.path.dirname(r['new_path']) == os.path.dirname(r['path'])
+        and (
+            (r['status'] == 'planned' and not r['flag_reason'])
+            # Outside the standard layout: the album's own folder is still renamed.
+            or (r['status'] == 'flagged' and r['flag_reason'] == NOT_IN_ARTIST_FOLDER_REASON)
+        )
     ]
 
     target_counts = Counter(r['new_path'] for r in rows if r['type'] == 'album' and r['new_path'])
@@ -1819,7 +2250,10 @@ def run_live(args):
     safe_rows, skipped = [], []
     for row in live_rows:
         dest = row['new_path']
-        already_exists = os.path.exists(dest) and not same_fs_object(row['path'], dest)
+        existing_dest = real_path(dest)
+        already_exists = existing_dest is not None and not same_fs_object(
+            real_path(row['path']) or row['path'], existing_dest
+        )
         if target_counts[dest] > 1 or already_exists:
             skipped.append(row)
         else:
@@ -1846,17 +2280,28 @@ def run_live(args):
                 f"Renamed {index} of {len(safe_rows)} album(s) so far ({len(errors)} error(s))..."
             )
 
-    applied = {id(r) for r in safe_rows}
+    # A renamed album outside the standard layout still needs filing, so its
+    # rows stay in the report: every row for it points at the new folder
+    # name, and the album row no longer carries the rename it just made.
+    renamed_paths = {r['path']: r['new_path'] for r in safe_rows if r['status'] == 'flagged'}
+    for row in rows:
+        if row['path'] in renamed_paths:
+            row['path'] = renamed_paths[row['path']]
+    for row in safe_rows:
+        if row['status'] == 'flagged':
+            row['new_path'] = ''
+
+    applied = {id(r) for r in safe_rows if r['status'] == 'planned'}
     review_rows = [
         r for r in rows
         if r.get('status') != 'skipped' and id(r) not in applied
     ]
     review_rows.sort(key=lambda r: (r['type'], r['path']))
-    write_report_csv(review_rows, POPULAR_FIELDNAMES, args.output_file)
-    retag.write_unique_tag_lists(uniques, args.output_file, POPULAR_RETAG_KINDS)
+    write_report_csv(review_rows, POPULAR_FIELDNAMES, output_file)
+    retag.write_unique_tag_lists(uniques, output_file, POPULAR_RETAG_KINDS)
     logger.info(
         f"{len(review_rows)} item(s) need manual review -> "
-        f"{os.path.abspath(args.output_file)}"
+        f"{os.path.abspath(output_file)}"
     )
 
     if errors:

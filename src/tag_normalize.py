@@ -15,15 +15,18 @@
 ### Import packages
 ################################################################################
 
+from typing import Callable, Container, Iterable, Optional
+
 from titlecase import titlecase
 
-from utils import get_tag, has_untrimmed_whitespace, strip_whitespace_defect
+from audio_backend import AudioFile
+from utils import get_tag, has_untrimmed_whitespace, strip_whitespace_defect, trim_whitespace
 
 ################################################################################
 ### Define functions
 ################################################################################
 
-def collapse_multivalue_tags(audio, keys):
+def collapse_multivalue_tags(audio: AudioFile, keys: Iterable[str]) -> bool:
     """
     Stage a collapse-to-one-comment fix on an open FLAC handle for the
     given tag keys: a key currently holding more than one raw Vorbis
@@ -39,11 +42,11 @@ def collapse_multivalue_tags(audio, keys):
     value under a key; this is what brings it into line.
 
     Args:
-        audio (FLAC): An already-open mutagen FLAC handle.
-        keys (iterable): Tag keys to check and collapse.
+        audio: An already-open FLAC or MP3 handle.
+        keys: Tag keys to check and collapse.
 
     Returns:
-        bool: True if any tag was collapsed.
+        True if any tag was collapsed.
     """
     changed = False
     if audio.tags is None:
@@ -61,7 +64,7 @@ def collapse_multivalue_tags(audio, keys):
     return changed
 
 
-def trim_tags(audio, keys):
+def trim_tags(audio: AudioFile, keys: Iterable[str]) -> bool:
     """
     Stage a whitespace trim on an open FLAC handle for the given tag keys.
 
@@ -71,11 +74,11 @@ def trim_tags(audio, keys):
     after every staging step it wants applied to this file.
 
     Args:
-        audio (FLAC): An already-open mutagen FLAC handle.
-        keys (iterable): Tag keys to check and trim.
+        audio: An already-open FLAC or MP3 handle.
+        keys: Tag keys to check and trim.
 
     Returns:
-        bool: True if any tag value was changed.
+        True if any tag value was changed.
     """
     changed = False
     if audio.tags is None:
@@ -96,14 +99,22 @@ def trim_tags(audio, keys):
     return changed
 
 
-def titlecase_value(value):
-    """TitleCase one string via the titlecase package. None/empty passes through unchanged."""
+def titlecase_value(value: Optional[str]) -> Optional[str]:
+    """
+    TitleCase one string via the titlecase package. None/empty passes through unchanged.
+
+    Args:
+        value: The string to TitleCase.
+
+    Returns:
+        The TitleCased string, or value unchanged if it is None or empty.
+    """
     if not value:
         return value
     return titlecase(value)
 
 
-def titlecase_unless_excepted(value, exceptions):
+def titlecase_unless_excepted(value: Optional[str], exceptions: Container[str]) -> Optional[str]:
     """
     TitleCase value, unless it's exactly one of exceptions.
 
@@ -115,11 +126,11 @@ def titlecase_unless_excepted(value, exceptions):
     titlecase package's own capitalization rules would otherwise mangle.
 
     Args:
-        value (str): The tag value to consider.
-        exceptions (Container): Values to leave untouched.
+        value: The tag value to consider.
+        exceptions: Values to leave untouched.
 
     Returns:
-        str: value unchanged if it's in exceptions, else its TitleCased form.
+        value unchanged if it's in exceptions, else its TitleCased form.
     """
     if not value:
         return value
@@ -128,7 +139,7 @@ def titlecase_unless_excepted(value, exceptions):
     return titlecase(value)
 
 
-def titlecase_or_leave(value, allowed_values):
+def titlecase_or_leave(value: Optional[str], allowed_values: Container[str]) -> Optional[str]:
     """
     TitleCase value only when doing so is what makes it match one of
     allowed_values, and only when it actually succeeds.
@@ -141,11 +152,11 @@ def titlecase_or_leave(value, allowed_values):
     it was for whatever validation flagged it in the first place.
 
     Args:
-        value (str): The tag value to consider.
-        allowed_values (Container): The set of values that count as valid.
+        value: The tag value to consider.
+        allowed_values: The set of values that count as valid.
 
     Returns:
-        str: value, unmodified or TitleCased, per the rule above.
+        value, unmodified or TitleCased, per the rule above.
     """
     if not value:
         return value
@@ -157,10 +168,16 @@ def titlecase_or_leave(value, allowed_values):
     return value
 
 
-def split_and_alphabetize(value, *, titlecase_each=True, exceptions=frozenset()):
+def split_and_alphabetize(
+    value: Optional[str],
+    *,
+    titlecase_each: bool = True,
+    exceptions: Container[str] = frozenset(),
+) -> Optional[str]:
     """
     Split a semicolon-delimited value into tokens, trim (and by default
-    TitleCase) each token, sort alphabetically (case-insensitive), and
+    TitleCase) each token (a token ending in an ellipsis keeps one trailing
+    space, see utils.trim_whitespace), sort alphabetically (case-insensitive), and
     rejoin with '; '.
 
     Does not reorder a token into "Last, First" form or attempt any
@@ -168,20 +185,20 @@ def split_and_alphabetize(value, *, titlecase_each=True, exceptions=frozenset())
     manual review via a bulk-retag CSV (see retag.py).
 
     Args:
-        value (str): A semicolon-delimited tag value, e.g. "the who; pixies".
-        titlecase_each (bool): Whether to TitleCase each token before
-            sorting (default True).
-        exceptions (Container): Tokens to leave untouched instead of
-            TitleCasing (see titlecase_unless_excepted). Only consulted
-            when titlecase_each is True.
+        value: A semicolon-delimited tag value, e.g. "the who; pixies".
+        titlecase_each: Whether to TitleCase each token before sorting
+            (default True).
+        exceptions: Tokens to leave untouched instead of TitleCasing (see
+            titlecase_unless_excepted). Only consulted when titlecase_each
+            is True.
 
     Returns:
-        str: The tokens, TitleCased (if requested), sorted, and rejoined
-            with '; '. Empty/None input passes through unchanged.
+        The tokens, TitleCased (if requested), sorted, and rejoined with
+        '; '. Empty/None input passes through unchanged.
     """
     if not value:
         return value
-    tokens = [token.strip() for token in value.split(';') if token.strip()]
+    tokens = [trim_whitespace(token) for token in value.split(';') if token.strip()]
     if not tokens:
         return value
     if titlecase_each:
@@ -190,8 +207,16 @@ def split_and_alphabetize(value, *, titlecase_each=True, exceptions=frozenset())
     return '; '.join(tokens)
 
 
-def flip_to_last_first(name):
-    """Convert 'First Last' to 'Last, First'; leave names already containing a comma as-is."""
+def flip_to_last_first(name: str) -> str:
+    """
+    Convert 'First Last' to 'Last, First'; leave names already containing a comma as-is.
+
+    Args:
+        name: A personal name.
+
+    Returns:
+        The name in 'Last, First' form.
+    """
     name = name.strip()
     if ',' in name:
         return name
@@ -201,15 +226,23 @@ def flip_to_last_first(name):
     return f"{parts[-1]}, {' '.join(parts[:-1])}"
 
 
-def stored_last_name_key(display_name):
-    """Sort key for a 'Last, First' formatted name: the text before the first comma."""
+def stored_last_name_key(display_name: str) -> str:
+    """
+    Sort key for a 'Last, First' formatted name: the text before the first comma.
+
+    Args:
+        display_name: A name, normally in 'Last, First' form.
+
+    Returns:
+        The casefolded last name.
+    """
     display_name = display_name.strip()
     if ',' in display_name:
         return display_name.split(',', 1)[0].strip().casefold()
     return display_name.casefold()
 
 
-def normalize_name_list_field(raw):
+def normalize_name_list_field(raw: Optional[str]) -> Optional[str]:
     """
     Normalize a raw ';'-delimited personal-name-list tag value for storage:
     - Split on ';'
@@ -222,11 +255,11 @@ def normalize_name_list_field(raw):
     (classical's Soloists and Composer).
 
     Args:
-        raw (str): A ';'-delimited tag value, e.g. "Isaac Stern; Ax, Emmanuel".
+        raw: A ';'-delimited tag value, e.g. "Isaac Stern; Ax, Emmanuel".
 
     Returns:
-        str: The people, normalized, deduped, sorted, and rejoined with
-            '; '. Empty/None input passes through unchanged.
+        The people, normalized, deduped, sorted, and rejoined with '; '.
+        Empty/None input passes through unchanged.
     """
     if not raw:
         return raw
@@ -246,19 +279,21 @@ def normalize_name_list_field(raw):
     return '; '.join(people)
 
 
-def stage_normalized_field(audio, tag_key, normalize_fn):
+def stage_normalized_field(
+    audio: AudioFile, tag_key: str, normalize_fn: Callable[[str], str]
+) -> bool:
     """
     Stage normalize_fn's transform on one open FLAC tag in place if it
     changes the value. Does not save -- same staging contract as trim_tags.
 
     Args:
-        audio (FLAC): An already-open mutagen FLAC handle.
-        tag_key (str): Tag key to read and, if changed, write back.
-        normalize_fn (callable): Takes the current string value, returns
-            the normalized value.
+        audio: An already-open FLAC or MP3 handle.
+        tag_key: Tag key to read and, if changed, write back.
+        normalize_fn: Takes the current string value, returns the
+            normalized value.
 
     Returns:
-        bool: True if the tag was changed.
+        True if the tag was changed.
     """
     current = get_tag(audio, tag_key)
     if not current:

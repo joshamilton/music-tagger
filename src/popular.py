@@ -14,7 +14,9 @@
 import os
 import re
 from dataclasses import dataclass
+from typing import Optional
 
+from schema import LibrarySchema
 from utils import normalize_nfc
 
 ################################################################################
@@ -34,35 +36,54 @@ class PopularPath:
     One popular-library path, split into its folder-structure parts.
 
     Attributes:
-        super_genre (str): Top-level folder.
-        genre_segments (list): The Genre folder, as a single-element list;
+        super_genre: Top-level folder.
+        genre_segments: The Genre folder, as a single-element list;
             empty if the path is too shallow to contain one. A list (not a
             bare string) so callers that report on it (Genre vs Folder's
             'Folder Depth') don't need a special case for "none".
-        artist (str or None): Artist folder name, or None if the path is too
+        artist: Artist folder name, or None if the path is too
             shallow to contain one.
-        grouping (str or None): Whatever sits between the artist and the
+        grouping: Whatever sits between the artist and the
             album, verbatim (joined with '/' if there is more than one
             level), or None if there isn't one. Not name-matched against any
             list -- the target layout fixes the Genre and Artist folders by
             position, so anything left over is the Grouping, whatever it is
             called.
-        album_path (str): Absolute path to the album folder.
-        album_basename (str or None): Basename of album_path, or None if no
+        album_path: Absolute path to the album folder.
+        album_basename: Basename of album_path, or None if no
             album folder could be located.
     """
     super_genre: str
-    genre_segments: list
-    artist: str | None
-    grouping: str | None
+    genre_segments: list[str]
+    artist: Optional[str]
+    grouping: Optional[str]
     album_path: str
-    album_basename: str | None
+    album_basename: Optional[str]
 
 ################################################################################
 ### Define functions
 ################################################################################
 
-def resolve_library_root(dir_path, schema):
+def find_library_root(dir_path: str, schema: LibrarySchema) -> str:
+    """
+    Find the library root for either library type: the folder whose files
+    are never deleted, and where reports go by default. For popular it is
+    found from dir_path with resolve_library_root; classical has no
+    Super-Genre folders, so its root is dir_path itself.
+
+    Args:
+        dir_path: Starting directory, typically --dir.
+        schema: The schema for this run's --library-type.
+
+    Returns:
+        The library root, as an absolute path.
+    """
+    if schema.library_type == 'popular':
+        return resolve_library_root(dir_path, schema)
+    return os.path.abspath(dir_path)
+
+
+def resolve_library_root(dir_path: str, schema: LibrarySchema) -> str:
     """
     Find the popular-library root (the folder whose immediate children are
     the ten Super-Genre folders), starting from dir_path -- which may
@@ -89,11 +110,11 @@ def resolve_library_root(dir_path, schema):
     name.
 
     Args:
-        dir_path (str): Starting directory, typically --dir.
-        schema (LibrarySchema): The popular schema (needs super_genres).
+        dir_path: Starting directory, typically --dir.
+        schema: The popular schema (needs super_genres).
 
     Returns:
-        str: The resolved library root, as an absolute path.
+        The resolved library root, as an absolute path.
     """
     current = os.path.abspath(dir_path)
     outermost_match = None
@@ -112,7 +133,7 @@ def resolve_library_root(dir_path, schema):
     return os.path.abspath(dir_path)
 
 
-def library_scope_depth(dir_path, root_dir):
+def library_scope_depth(dir_path: str, root_dir: str) -> int:
     """
     How many folders below root_dir dir_path sits.
 
@@ -120,11 +141,11 @@ def library_scope_depth(dir_path, root_dir):
     folder, 2 a Genre folder, and so on.
 
     Args:
-        dir_path (str): The directory to measure (typically --dir).
-        root_dir (str): The library root, e.g. from resolve_library_root.
+        dir_path: The directory to measure (typically --dir).
+        root_dir: The library root, e.g. from resolve_library_root.
 
     Returns:
-        int: The depth.
+        The depth.
     """
     rel = os.path.relpath(os.path.abspath(dir_path), root_dir)
     if rel == os.curdir:
@@ -132,7 +153,7 @@ def library_scope_depth(dir_path, root_dir):
     return len(rel.split(os.sep))
 
 
-def decompose_popular_track_path(path, root_dir):
+def decompose_popular_track_path(path: str, root_dir: str) -> Optional[PopularPath]:
     """
     Split a popular-library path into its folder-structure parts.
 
@@ -143,12 +164,12 @@ def decompose_popular_track_path(path, root_dir):
     Grouping, however many levels and whatever it is called.
 
     Args:
-        path (str): Absolute track (or album) path under root_dir.
-        root_dir (str): The library root (see resolve_library_root).
+        path: Absolute track (or album) path under root_dir.
+        root_dir: The library root (see resolve_library_root).
 
     Returns:
-        PopularPath or None: None if path is not under root_dir, or is
-            root_dir itself.
+        The path's parts, or None if path is not under root_dir, or is
+        root_dir itself.
     """
     try:
         rel = os.path.relpath(path, root_dir)
@@ -161,7 +182,11 @@ def decompose_popular_track_path(path, root_dir):
     # (NFD), while tag values (utils.get_tag) and schema keys are NFC.
     # Normalize here, the single funnel for every PopularPath field, so
     # every downstream folder-vs-tag comparison is normalization-safe.
-    segments = [normalize_nfc(segment) for segment in rel.split(os.sep)]
+    # album_path is the one exception: it must name the real folder, and on
+    # such a share a folder stored as NFD is only found by its NFD name. It is
+    # built from the raw segments, so a rename or move can open it.
+    raw_segments = rel.split(os.sep)
+    segments = [normalize_nfc(segment) for segment in raw_segments]
     if len(segments) < 2:
         return None
 
@@ -171,7 +196,8 @@ def decompose_popular_track_path(path, root_dir):
         album_segments = file_segments[:-1]               # drop a trailing "Disc N"
     else:
         album_segments = file_segments
-    album_path = os.path.join(root_dir, *album_segments) if album_segments else root_dir
+    raw_album_segments = raw_segments[:len(album_segments)]
+    album_path = os.path.join(root_dir, *raw_album_segments) if raw_album_segments else root_dir
     album_basename = album_segments[-1] if album_segments else None
 
     between = album_segments[1:-1]                        # Genre, Artist, [Grouping...]

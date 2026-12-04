@@ -30,12 +30,15 @@ These commands accept the `--library-type` flag but behave the same either way.
 - `structure`: Organizes album directories and their contents
 - `convert`: Converts high-resolution FLAC files to 16-bit 44 kHz
 - `remove_flac`: Removes FLAC, log, cue, files after converting an album to MP3
-- `cleanup`: Strips all tags disallowed by the tag/field schema from `config/library-schema.yml`.
 
 ### Mode-dependent behavior:
 Behavior of these commands depends on the `--library-type` flag.
-- `catalog`: Builds a database and XLSX catalog of every tagged track
-- `standardize`: Brings folder and tag structure into compliance with my personal standards, and flags items which require manual review and correction
+- `cleanup`: Removes files and tags that are not allowed. For popular, `--library-format` picks the Lossless (FLAC) or Lossy (MP3) copy of the library
+- `catalog`: Builds a database and XLSX catalog of every tagged track. For popular, `--library-format` picks the Lossless (FLAC) or Lossy (MP3) copy of the library, each with its own database
+- `standardize`: Brings folder and tag structure into compliance with my personal standards, and flags items which require manual review and correction. For popular, `--library-format` picks the Lossless (FLAC) or Lossy (MP3) copy of the library
+
+### Popular only:
+- `mirror`: Keeps the Lossy (MP3) library an exact mirror of the Lossless (FLAC) library: each Lossy album that is not a mirror of its Lossless album is deleted and converted again from the FLAC files
 
 ## Prerequisites
 
@@ -90,7 +93,7 @@ Open the Command Palette and run "Dev Containers: Attach to Running Container...
 ### Run the tool
 From a terminal in the attached VS Code window, run the tool as usual but against `/music`:
 ```bash
-python /workspace/src/tagger.py standardize --library-type popular --mode live --dir /music/{classical, popular}/ --output-file /music/{classical, popular}/standardize-popular.csv
+python /workspace/src/tagger.py standardize --library-type popular --library-format lossless --mode live --dir /music/Lossless
 ```
 
 ### Stopping
@@ -133,7 +136,7 @@ Recording Metadata
 - `Genre`: Musical genre
 - `Artist`: Performing artist
 - `AlbumArtist`: For compilations (albums with multiple artists), a singular artist to be used for filing
-- `Date`: Recording year
+- `Date`: The year of first release for contemporaneous studio albums and greatest-hits compilations, and the year each track was recorded for live albums, posthumous albums, and compilations of archival recordings.
 - `Album`: Full album title
 - `DiscNumber`: For multi-disc sets
 - `TrackNumber`: Position on disc
@@ -149,6 +152,14 @@ Each is stored as a single Vorbis comment as a `; `-separated list, sorted alpha
 Standardize mode collapses any tag it finds with more than one comment into a single `; `-joined one.
 - `dry-run`/`live`'s bulk-retag companion CSVs list each tag value as its own row, not the whole joined string, so a correction only has to name the one entry that's wrong.
 - `catalog`'s XLSX export splits a multi-valued tag into one row per value in any summary tab that includes it.
+
+## Accented names: NFC and NFD
+
+A letter with an accent, such as the `é` in `André`, can be stored as Unicode text in two ways. NFC stores it as one character. NFD stores it as two characters: the letter `e`, then a separate accent mark. The two look the same on screen, but they are stored differently, so a program that looks for a name in one form can fail to find the same name stored in the other.
+
+`music-tagger` writes tag values as NFC, because tools that read them (players, media servers) expect NFC encodings. `music-tagger` also writes file and folder names derived from tags. These also use NFC.
+
+However, macOS shows the names as NFD when accessing a network drive using SMB. Therefore, whenever `music-tagger` checks whether a file or folder exists, or opens or renames a file or folder, it looks the name up as the mount lists it (NFC or NFD), using `real_path` in `src/utils.py`
 
 ## Usage
 All commands are invoked through `python src/tagger.py <command> ...`.
@@ -208,34 +219,51 @@ Arguments:
 - `--excel_out`: Output Excel file for failed tags (required)
 
 ### Cleanup
-Remove non-music files and strip all tags disallowed by the tag/field schema from `config/library-schema.yml`.
+Remove files an album folder may not hold, and tags that are not allowed. The allowed files for each copy of the library, and the allowed FLAC tags for each library type, are listed in `config/library-schema.yml`.
 
 ```bash
 python src/tagger.py \
     cleanup \
     --library-type {classical, popular} \
+    [--library-format {lossless, lossy}] \
     --dir path/to/music/files \
     [--dry-run]
 ```
 
+Example, the Lossy library in Docker:
+
+```bash
+python /workspace/src/tagger.py cleanup --library-type popular --library-format lossy --dir /music/Lossy --dry-run
+```
+
 This will:
 
-- Strip any FLAC tag not on the allowed list for this `--library-type`
-- Find and remove files that are not FLAC, CUE, LOG, PDF, README.txt, or Setlist Info.txt
-- Rename a file with an uppercase extension (.FLAC, .LOG) to lowercase
-- Add a default padding block so later tag writes stay fast
-- Write `rename.txt`, `delete.txt`, `busy.txt`, `tags.csv`, and `padding.csv` to `--dir`, listing what was changed (or, with `--dry-run`, what would be changed)
+- Find and remove files that the copy of the library may not hold:
+    - `lossless`: anything that is not FLAC, CUE, LOG, PDF, `README.txt`, or `Setlist Info.txt`
+    - `lossy`: anything that is not MP3, PDF, `README.txt`, or `Setlist Info.txt` (so `.flac`, `.cue`, and `.log` files are removed)
+- Never delete a file that sits directly in the library root, such as `catalog-popular.db` or the reports. The root is the folder holding the Super-Genre folders (popular, found from `--dir`), or `--dir` itself (classical)
+- Rename a file with an uppercase extension (.FLAC, .MP3, .LOG) to lowercase
+- Find every tag attached to each audio file, whatever order the tags were added in: ID3v2 tags at the front, and ID3v1, APEv2 (often written by ReplayGain tools), Lyrics3, and appended ID3v2 tags at the end
+- FLAC: keep only the file's own Vorbis comments. Strip any comment not on the allowed list for this `--library-type`, remove every other tag attached to the file, remove every embedded picture (cover art and any other `PICTURE` block), and add a default padding block so later tag writes stay fast
+- MP3: keep only the file's own ID3v2 tag, with only the popular tags in it. Remove every ID3v2 frame that is not one of the popular tags (cover art, comments, ReplayGain and other `TXXX` frames), and every other tag attached to the file. A file with a disallowed frame or an ID3v1 tag keeps its popular tag values and is saved as ID3v2.4. A field missing from the ID3v2 tag takes the ID3v1 value, so a file whose only tag was ID3v1 keeps those values; `standardize` then checks them
+- Remove tags without touching the audio. A file with nothing to remove is not touched
+- Write reports to `--output-dir`, listing what was changed (or, with `--dry-run`, what would be changed):
+    - `cleanup_rename.txt`, `cleanup_delete.txt`, `cleanup_busy.txt`: files renamed, deleted, or skipped because they were in use
+    - `cleanup_tags.csv`: every tag removed, one row each, with columns `path`, `tag_type`, and `tag`. `tag_type` is `Vorbis` (a FLAC's own tags), `Picture` (a FLAC's embedded picture), `ID3v2`, `ID3v1`, `APEv2`, or `Lyrics3`. `tag` is the Vorbis name, the picture type (such as `COVER_FRONT`), the ID3v2 frame (such as `APIC:cover`), the APEv2 item (such as `REPLAYGAIN_TRACK_GAIN`), or `(entire tag)` for a tag removed as a whole
+    - `cleanup_padding.csv` (lossless only): each FLAC that lacked a padding block
 
 #### Speed on a large library
 
-- `--jobs N` (default 6) scans and fixes FLAC files in parallel, and renames/deletes non-music files in parallel
+- `--jobs N` (default 6) scans and fixes FLAC or MP3 files in parallel, and renames/deletes non-music files in parallel
 - `--file-list-out path.txt` writes every file path found this run, one per line
 - `--file-list path.txt` on a later run reads that file and skips the discovery walk of `--dir`. Since it's a snapshot of what the tree looked like when it was written, a file added to the library afterward won't be seen until a plain walk (no `--file-list`) is run again
 
 Arguments:
 - `--library-type`: `classical` or `popular` (required)
+- `--library-format`: `lossless` (FLAC files) or `lossy` (MP3 files). Required with `popular`. With `classical` only `lossless` is accepted, and it is the default
 - `--dir`: Directory to scan for files (required)
-- `--dry-run`: Generate a report without making changes
+- `--dry-run`: Generate the reports without making changes
+- `--output-dir`: Folder for the reports (default: the library root, as above)
 - `--file-list`: Text file of paths from an earlier `--file-list-out`; skips the discovery walk
 - `--file-list-out`: Write the discovered file paths, one per line, to this file
 - `--jobs`: Parallel threads for scanning and fixing files (default 6). `--jobs 1` runs serially
@@ -255,13 +283,14 @@ Arguments:
 - `--dir`: Directory to scan for files (required)
 
 ### Convert
-Convert FLAC files that are not already 16-bit 44 kHz to 16-bit 44 kHz. Supports an overwrite option and dry-run reports.
+Convert FLAC files that are not already 16-bit 44 kHz to 16-bit 44 kHz. Supports an overwrite option and dry-run reports. Works on FLAC files only (the Lossless library).
 
 ```bash
 python src/tagger.py \
     convert \
     --library-type {classical, popular} \
     --dir path/to/music/files \
+    [--output-dir path/to/reports] \
     [--dry-run] [--overwrite]
 ```
 
@@ -271,14 +300,24 @@ Or convert from a previously generated file list:
 python src/tagger.py \
     convert \
     --library-type {classical, popular} \
-    --file-list convert.csv \
+    --file-list path/to/library/convert.csv \
+    [--output-dir path/to/reports] \
     [--overwrite]
 ```
 
+Reports, written to `--output-dir`. Each is written on every run that produces it, even when it has no rows, so it replaces the report of an earlier run in the same folder:
+- `convert.csv` -- dry run: each FLAC to convert, with its bit depth and sample rate. Feed it back with `--file-list`
+- `convert_failures.csv` -- every `--dir` scan: FLAC files whose bit depth and sample rate could not be read (corrupt or unreadable)
+- `convert_errors.csv` -- every run that converts: files sox failed to convert, with the error
+- `convert_warnings.csv` -- every run that converts: files sox converted but warned about (for example, "dither clipped N samples")
+
+A `--file-list` run does no scan, so it leaves `convert_failures.csv` from the dry run in place; a dry run converts nothing, so it leaves `convert_errors.csv` and `convert_warnings.csv` in place.
+
 Arguments:
-- `--library-type`: `classical` or `popular` (required; no effect on this command)
+- `--library-type`: `classical` or `popular` (required). Used only to find the library root for the reports
 - `--dir`: Directory to scan for FLAC files (must specify `--dir` or `--file-list`)
 - `--file-list`: CSV of files to convert (must specify `--dir` or `--file-list`)
+- `--output-dir`: Folder for the reports (default: the library root -- for popular, the folder holding the Super-Genre folders, found from `--dir`; for classical, `--dir` itself; with only `--file-list`, the folder the file list is in)
 - `--dry-run`: Generate a report of files to convert without converting
 - `--overwrite`: Overwrite the original files after conversion
 
@@ -334,7 +373,7 @@ Arguments:
 - `--output-csv`: Path to the output CSV file summarizing all actions (default: `output.csv` in `--dir`)
 
 ### Standardize
-Brings folder and tag structure into compliance with my personal standards, and flags items which require manual review and correction.
+Brings folder and tag structure into compliance with my personal standards, and flags items which require manual review and correction. For popular, it works on either copy of the library: `--library-format lossless` (FLAC files) or `--library-format lossy` (MP3 files). Classical is lossless only.
 
 Has three modes, selected with `--mode`:
 - `dry-run`: writes one row per album that needs fixing, and changes nothing.
@@ -345,23 +384,40 @@ Has three modes, selected with `--mode`:
 # dry-run
 python src/tagger.py standardize \
     --library-type {classical, popular} \
+    [--library-format {lossless, lossy}] \
     --mode dry-run \
     --dir path/to/library \
-    --output-file report.csv
+    [--output-dir path/to/reports]
 
 # live
 python src/tagger.py standardize \
     --library-type {classical, popular} \
+    [--library-format {lossless, lossy}] \
     --mode live \
     --dir path/to/library \
-    --output-file report.csv
+    [--output-dir path/to/reports]
 
 # apply
 python src/tagger.py standardize \
     --library-type {classical, popular} \
+    [--library-format {lossless, lossy}] \
     --mode apply \
-    --file-list report.csv
+    --dir path/to/library \
+    --file-list path/to/library/standardize.csv
 ```
+
+Example, a dry run of one Super-Genre of the Lossy library in Docker, with the reports in their own folder:
+
+```bash
+python /workspace/src/tagger.py standardize \
+    --library-type popular \
+    --library-format lossy \
+    --mode dry-run \
+    --dir "/music/Lossy/Electronic" \
+    --output-dir "/music/standardize-reports/Electronic"
+```
+
+The reports go to `--output-dir`, which defaults to the library root (for popular, the folder holding the Super-Genre folders, found from `--dir`; for classical, `--dir` itself). The main report is `standardize.csv`; the bulk-retag files are named after it (`standardize_genres.csv`, and so on). A run overwrites the reports of an earlier run in the same folder.
 
 `live` mode will automatically update the library to comply with the following standards, and flag items which require manual review and correction:
 
@@ -372,11 +428,11 @@ python src/tagger.py standardize \
 - An album folder must contain no subfolders OR two more more `Disc` subfolders
 - Every subfolder of an album folder is a disc folder named exactly `Disc NN`
     - `NN` must be zero-padded to the digit width of the highest disc number
-    - Disc numbers must run `1..D` with no gaps
+    - Disc numbers must run `1..D` with no gaps, counting only the disc folders that hold audio. A gap is closed by renumbering the discs, in their current order
     - Trailing subtitles are not allowed
-- A `Disc` folder must contain `.flac`/`.cue`/`.log`/`.pdf`
+- A `Disc` folder must contain audio files (`.flac` in lossless, `.mp3` in lossy). One with no audio is not a disc: it is deleted, together with any `.cue` and `.log` file in it (the file names are logged as a warning). If it holds a `.pdf`, the album is blocked instead
 - A single lone `Disc` folder is not allowed
-- Non-disc subfolders are not allowed
+- Non-disc subfolders are not allowed. One holding no file to keep (lossless: `.flac`, `.cue`, `.log`, `.pdf`; lossy: `.mp3`, `.pdf`) is deleted; one holding such a file blocks the album
 - `DISCNUMBER` is present only on multi-disc albums
     - Present on every track
     - Must be a bare number (no `1/2`)
@@ -387,13 +443,13 @@ python src/tagger.py standardize \
     - Must restart at `1` in each disc folder
     - Must run `1..N` within a disc folder with no gaps or duplicates
     - Must be zero-padded to the album's widest track number, counting every disc
-- The `NN` prefix of each `NN - Title.flac` filename must match its `TRACKNUMBER`
-- CUE and LOG files are named after the `Album` tag
+- The `NN` prefix of each `NN - Title.flac` (or `.mp3`) filename must match its `TRACKNUMBER`
+- CUE and LOG files are named after the `Album` tag (lossless only: a lossy album may not hold them, and `cleanup` deletes them)
     - Single-disc album: `<Album>.cue` and `<Album>.log`, in the album folder
     - Multi-disc album: `<Album> - Disc N.cue` and `<Album> - Disc N.log`, in each `Disc N` folder
     - At most one `.cue` and one `.log` per folder
     - The `Album` tag must have the same value across the album's tracks
-- No tag may have leading or trailing whitespace
+- No tag may have leading or trailing whitespace, except one trailing space after an ellipsis (` ... `)
 
 
 ##### Classical
@@ -413,6 +469,7 @@ python src/tagger.py standardize \
     - An ASCII `:` in the `ALBUM` tag is written as ` -` in the folder name
     - `Soloists` must be stored as `Last, First`, sorted alphabetically by last name, with exact duplicates removed
     - The standards in `Both Libraries` also apply
+- Each track file is named `NN - Title.flac` where `Title` is the `TITLE` tag. A title too long is shortened to 200 bytes
 
 ##### Popular
 
@@ -427,36 +484,46 @@ python src/tagger.py standardize \
     - Compilation: every track's `ALBUMARTIST` is the Artist folder name
 - Each album folder is named `[YYYY] ALBUM`
     - `[YYYY]` is the earliest `DATE` tag across the album's tracks
-    - An ASCII `:` in the `ALBUM` tag is written as ` -` in the folder name
+    - In the folder name, an ASCII `:` in the `ALBUM` tag is written as ` -`, and a `/` is written as `_`
     - Year-letter suffixes (`[1975a]`) are not allowed
     - Compound folders, chaining two dated releases, are not allowed
 - `DATE` must be a plain four-digit year
-- `ALBUM` and `DATE` must agree across an album's tracks
+- `ALBUM` must agree across an album's tracks
+- `DATE` may differ between tracks, but the folder year must be the earliest `DATE`
 - The `[YYYY] ALBUM` name must be unique for a given artist (keyed on `ALBUMARTIST`, or `ARTIST` where there is none)
 - Multi-valued `ARTIST` and `ALBUMARTIST` are semicolon-delimited lists, each name sorted alphabetically
+- Each track file is named `NN - Title.flac` (or `.mp3`), where `Title` is the `TITLE` tag. Any of `\ / : * ? " < > |` in the title becomes `_`, and a title too long is shortened to 200 bytes
 - `GENRE`, `ARTIST`, `ALBUMARTIST`, `ALBUM`, and `TITLE` are TitleCased, except a name listed in `config/library-schema.yml`'s `titlecase_exceptions` (e.g. `ABBA`, `AC/DC`), which is left exactly as written
+- Lossy only: every MP3 has an ID3v2.4 tag and no ID3v1 tag
 - The standards in `Both Libraries` also apply
 
 #### How fixes are applied
 
-`live` mode applies every fix in the list below automatically, then writes a report to `--output-file` of whatever is left needing human review. See "Reviewing reports" for what that file contains, then "Apply mode" for how to apply the fixes. If you would rather see everything before anything changes, run `dry-run` first: it runs the exact same checks as `live` but touches nothing, so its report includes rows a `live` run would have already fixed on its own.
+`live` mode applies every fix in the list below automatically, then writes a report (`standardize.csv` in `--output-dir`) of whatever is left needing human review. See "Reviewing reports" for what that file contains, then "Apply mode" for how to apply the fixes. If you would rather see everything before anything changes, run `dry-run` first: it runs the exact same checks as `live` but touches nothing, so its report includes rows a `live` run would have already fixed on its own.
 
 The following violations are fixed automatically by `--mode live`, for both library types:
 - A tag holding more than one raw value is collapsed into a single `; `-joined comment
 - Soloists/Composer tag normalization (classical: each person reordered to "Last, First", sorted, duplicates removed) or `ARTIST`/`ALBUMARTIST` sorting (popular: semicolon list, each name sorted alphabetically -- no reordering to "Last, First")
 - `GENRE`, `ARTIST`, `ALBUMARTIST`, `ALBUM`, `TITLE` TitleCased (popular only; `GENRE` only when doing so is what makes it valid -- an already-valid value like `R&B` is never touched; a name in `config/library-schema.yml`'s `titlecase_exceptions` is never touched either)
-- Leading/trailing whitespace trimmed from every tag expected to hold a string, and from the album folder name (Artist folder name too, for popular)
+- Leading/trailing whitespace trimmed from every tag expected to hold a string, and from the album and artist folder names. One trailing space after an ellipsis is kept.
 - Disc-folder renames
+- Disc folder with no audio deleted
+- Disc folders that hold audio renumbered `1..D` when their numbers have a gap (folder names, `DISCNUMBER`, and CUE/LOG names change together)
 - `DISCNUMBER` set to match its folder
 - Single-disc `DISCNUMBER`s removed
 - `N/total` `DISCNUMBER` or `TRACKNUMBER` reduced to `N`
 - Per-disc `TRACKNUMBER` renumbering
 - `TRACKNUMBER` zero-padding with the matching file rename
+- Track file renamed to `NN - Title` to match its `TRACKNUMBER` and `TITLE` tags, after the title is TitleCased (popular only). `dry-run` counts these in the log, and does not write them to the report
+- Track filenames over 200 bytes without the extension are cut to 200 bytes and reported in the log.
 - Empty non-disc subfolder deleted
 - CUE/LOG renames
 - Folder renamed to its derived name based on tags
+- An MP3 tag that is not ID3v2.4 (ID3v2.3, or ID3v1 only), or an MP3 that still has an ID3v1 tag, rewritten as ID3v2.4 with its values kept and the ID3v1 tag removed (lossy only). `dry-run` counts these in the log, and does not write them to the report
 
 Everything else is flagged for manual correction as a `blocked album`. An album is blocked by any of:
+- a duplicate disc number (two folders for the same disc)
+- a disc folder with no audio that holds a `.pdf`
 - a gap or a duplicate in a disc's track numbers
 - a disc folder with no `TRACKNUMBER` on any track
 - a non-numeric `DISCNUMBER` or `TRACKNUMBER` (`A5`, `Two`); an `N/total` form like `5/12` is auto-fixed, not a block
@@ -464,11 +531,11 @@ Everything else is flagged for manual correction as a `blocked album`. An album 
 - a flattened multi-disc set: a `DISCNUMBER` of `2` or higher, or repeated track numbers, on an album with no matching disc folders
 - loose audio files sitting beside a disc folder
 - a combined-disc folder name (`Disc 1 - 2`, `Disc 1 & 2`)
-- a non-disc subfolder that holds a `.flac`/`.cue`/`.log`/`.pdf`
+- a non-disc subfolder that holds a file to keep (lossless: `.flac`, `.cue`, `.log`, `.pdf`; lossy: `.mp3`, `.pdf`)
 
 #### Reviewing reports
 
-`dry-run` and `live` write the same report to `--output-file`: one row per album that needs fixing. `dry-run` writes every such row, since nothing has been applied yet. A `live` run has already applied what it safely could, so its report only holds what is left (a subset of what `dry-run` would have written).
+`dry-run` and `live` write the same report, `standardize.csv` in `--output-dir`: one row per album that needs fixing. `dry-run` writes every such row, since nothing has been applied yet. A `live` run has already applied what it safely could, so its report only holds what is left (a subset of what `dry-run` would have written).
 
 ##### Both Libraries
 
@@ -488,14 +555,14 @@ Columns beyond the shared ones:
 The `new_*` columns are the values tag was resolved to. `new_path` is applied as a folder rename. To correct a tag itself across the library, use bulk retagging below.
 
 **Bulk retagging**
-A `dry-run` or `live` run also writes, next to `--output-file`:
-- `{stem}_albums.csv`
-- `{stem}_orchestras.csv`
-- `{stem}_conductors.csv`
-- `{stem}_soloists.csv`
-- `{stem}_composers.csv`
-- `{stem}_arrangers.csv`
-- `{stem}_genres.csv`
+A `dry-run` or `live` run also writes, next to `standardize.csv`:
+- `standardize_albums.csv`
+- `standardize_orchestras.csv`
+- `standardize_conductors.csv`
+- `standardize_soloists.csv`
+- `standardize_composers.csv`
+- `standardize_arrangers.csv`
+- `standardize_genres.csv`
 
 Each holds the distinct values of that tag, with a blank `new_*` column to fill in.
 
@@ -512,11 +579,11 @@ A `genre-folder` or `grouping-folder` problem is written once per album, so ever
 An `artist-folder` row is an album whose own `ARTIST`/`ALBUMARTIST` disagrees with its folder. An `album-collision` row is two albums resolving to the same name. Apply these fixes the same way any as other album row: fill in `new_path`, or `new_artist`/`new_album_artist` for an identity fix.
 
 **Bulk retagging**
-A `dry-run` or `live` run also writes, next to `--output-file`:
-- `{stem}_genres.csv`
-- `{stem}_artists.csv` (pools every distinct value of `ARTIST` and `ALBUMARTIST`)
-- `{stem}_albums.csv`
-- `{stem}_titles.csv`
+A `dry-run` or `live` run also writes, next to `standardize.csv`:
+- `standardize_genres.csv`
+- `standardize_artists.csv` (pools every distinct value of `ARTIST` and `ALBUMARTIST`)
+- `standardize_albums.csv`
+- `standardize_titles.csv`
 
 Each holds the distinct values of that tag, with a blank `new_*` column to fill in.
 
@@ -524,7 +591,7 @@ Each holds the distinct values of that tag, with a blank `new_*` column to fill 
 
 `--mode apply --file-list <path>` accepts either kind of file "Reviewing reports" describes. Which one is auto-detected from its columns:
 - A **report** (from `dry-run` or `live`): applies every row marked `planned`, then skips the rest.
-- A **bulk-retag CSV** (with its `new_*` column filled in): rewrites the matching tag on every FLAC file under `--dir` in place, then re-runs `live`'s automatic fixes on any album it touched, since a changed tag can change that album's derived folder name.
+- A **bulk-retag CSV** (with its `new_*` column filled in): rewrites the matching tag on every audio file (FLAC or MP3, per `--library-format`) under `--dir` in place, then re-runs `live`'s automatic fixes on any album it touched, since a changed tag can change that album's derived folder name.
 
 To apply a report:
 1. Review every row whose `status` is `flagged`.
@@ -548,9 +615,10 @@ On a large library, most of a run is re-confirming albums that need nothing. `--
 #### Arguments
 
 - `--library-type` -- `classical` or `popular` (required). Selects the schema and the rules above.
+- `--library-format` -- `lossless` (FLAC files) or `lossy` (MP3 files). Required with `--library-type popular`. With `--library-type classical` only `lossless` is accepted, and it is the default.
 - `--mode` -- `dry-run`, `live`, or `apply` (required). See the mode descriptions above.
-- `--dir` -- Library folder to scan. Required for `--mode dry-run` and `--mode live`, and for a bulk-retag `--mode apply`.
-- `--output-file` -- Report CSV path. Required for `--mode dry-run` and `--mode live`, and for a bulk-retag `--mode apply` (popular). With `dry-run` it is the full plan; with `live`, or a bulk-retag apply, it is the leftover items that still need manual review.
+- `--dir` -- Library folder to scan. Required for `--mode dry-run` and `--mode live`, for a bulk-retag `--mode apply`, and for any popular `--mode apply`.
+- `--output-dir` -- Folder for `standardize.csv` and the bulk-retag CSVs (default: the library root). With `dry-run` the report is the full plan; with `live`, or a bulk-retag apply, it is the leftover items that still need manual review.
 - `--file-list` -- Required for `--mode apply`: either a previous report with `planned` rows filled in, or one of its bulk-retag companion CSVs (`original_*`/`new_*` columns) -- auto-detected.
 - `--scope-file` -- With `--mode dry-run` or `--mode live`: a CSV (typically a previous report from this same command) whose rows replace the walk over `--dir`. Not with `--mode apply`.
 - `--jobs` -- Parallel threads (default 6). `--jobs 1` runs serially.
@@ -559,29 +627,39 @@ On a large library, most of a run is re-confirming albums that need nothing. `--
 
 ### Catalog
 
-Build or update an inventory of every FLAC track in a directory, reading the canonical tags already on each file:
+Build or update an inventory of every track in a directory, reading the canonical tags already on each file. For popular, `--library-format` picks the copy of the library: FLAC files (lossless) or MP3 files (lossy). Each copy needs its own database.
 
 ```bash
 python src/tagger.py \
     catalog \
     --library-type {classical, popular} \
+    [--library-format {lossless, lossy}] \
     --dir "path/to/music/library" \
-    --db {classical, popular}-catalog.db \
+    --db {classical, popular, lossy}-catalog.db \
     [--prune]
 ```
 
-This will:
-- Scan the directory recursively for FLAC files
-- Read the fields for this `--library-type` directly from each file
-- Repair any file that's missing an audio checksum
-- Add or update one row per track in the SQLite database and the XLSX export
-- Key every track on `audio_md5`, a checksum of the decoded audio
-- Write `missing_checksums.csv` next to `--db` if any checksums were missing 
-- Write `duplicates.csv` if two files share real identical audio
-- Refuse to run if the database was built for the other `--library-type`
-- With `--prune`, delete any row not seen in this scan
+Example, the Lossy library in Docker:
 
-The SQLite database has one `tracks` table, keyed on `audio_md5`, with a `path` column, a `last_seen` timestamp, and one column per catalog field for this `--library-type`. The XLSX export always has a `Tracks` tab mirroring that table, plus summary tabs that differ by library:
+```bash
+python /workspace/src/tagger.py catalog --library-type popular --library-format lossy --dir /music/Lossy --db /music/Lossy/catalog-lossy.db --prune
+```
+
+This will:
+- Scan the directory recursively for FLAC files (`lossless`) or MP3 files (`lossy`)
+- Read the fields for this `--library-type` directly from each file
+- Record `audio_md5` for every track, a checksum of its audio that tag edits, renames, and moves do not change. Two files with the same audio each keep their own row:
+    - FLAC: the checksum of the decoded audio that the encoder stored in the file. A file missing it (all zeros) is repaired: the real checksum is computed and written into the file
+    - MP3: an MD5 of the file's audio bytes, with its ID3v2, APEv2, and ID3v1 tags left out. Computing it reads the whole file, so it is stored in the database and reused while the file's size and modification time are unchanged. The first run on a library hashes every file and takes much longer than later runs; it saves its progress as it goes, so an interrupted run keeps most of its work
+- Add or update one row per file in the SQLite database and the XLSX export. `last_seen` is the time of the run, in UTC
+- Refuse to run if the database was built for the other `--library-type` or the other `--library-format`
+- With `--prune`, delete any row not seen in this scan (use it only when `--dir` is the whole library)
+- Write reports to `--output-dir`:
+    - `catalog_missing_checksums.csv`: each FLAC that was missing its checksum, and whether it was repaired
+    - `catalog_missing_values.csv`: each track with a missing or blank tag
+    - A report with nothing to list is not written, and an old copy is removed
+
+The SQLite database has one `tracks` table, one row per file, keyed on `path`, with an indexed `audio_md5` column, a `last_seen` timestamp, and one column per catalog field for this `--library-type`. A `meta` table records the library type and format. A Lossy database also has an `identity_cache` table holding each MP3's stored checksum. The XLSX export always has a `Tracks` tab mirroring the `tracks` table, plus summary tabs that differ by library:
 
 For `--library-type classical`:
 - Summary tab: `Unique Works`, one row per distinct combination of `Composer`, `Genre`, `Arranger`, `Work`, `Work Number`, `InitialKey`, `Catalog #`, `Opus`, `Opus Number`, `Epithet`, and `Movement`
@@ -590,13 +668,81 @@ For `--library-type popular`:
 - Summary tabs: `Unique Genres`, `Unique Artists`, `Unique Dates`, `Unique Albums`, and `Unique Titles`, each a single sorted column of distinct tag values
 - `Unique Artists` pools `ARTIST` and `ALBUMARTIST` into one column
 
-If any checksums were missing, `catalog` also writes `missing_checksums.csv` in the same directory as `--db`; if any genuine audio duplicates were found, it writes `duplicates.csv` there too (see "Track identity" above for both).
-
 Arguments:
 - `--library-type`: `classical` or `popular` (required)
+- `--library-format`: `lossless` (FLAC files) or `lossy` (MP3 files). Required with `popular`. With `classical` only `lossless` is accepted, and it is the default
 - `--dir`: Directory containing music files (required)
 - `--db`: filename for the SQLite catalog database and XLSX export (required)
 - `--prune`: Remove rows for tracks no longer found in `--dir`
+- `--output-dir`: Folder for the reports (default: the library root -- the folder holding the Super-Genre folders for popular, found from `--dir`; `--dir` itself for classical)
+- `--jobs`: Parallel threads for reading files (default 6). `--jobs 1` runs serially
+- `--rehash`: MP3 only. Compute every file's checksum again instead of reusing stored ones
+
+### Mirror
+Keep the Lossy (MP3) library an exact mirror of the Lossless (FLAC) library. `mirror` compares the two libraries by exact album path, from their catalog databases, and replaces every Lossy album that is not a mirror with a fresh conversion of its Lossless album. Catalog both libraries first (`catalog --prune`), and run `cleanup` and `standardize` on Lossy before the Lossy catalog, so the catalogs describe the libraries as they are.
+
+```bash
+python src/tagger.py \
+    mirror \
+    --library-type popular \
+    --mode {dry-run, live} \
+    --dir path/to/Lossy \
+    --lossless-root path/to/Lossless \
+    [--lossless-catalog path/to/catalog.db] \
+    [--lossy-catalog path/to/catalog.db] \
+    [--output-dir path/to/reports] \
+    [--file-list-out path/to/new_files.txt] \
+    [--album-list-out path/to/new_albums.txt] \
+    [--jobs 3]
+```
+
+Example, a dry run of one Super-Genre in Docker, with the reports in their own folder:
+
+```bash
+python /workspace/src/tagger.py mirror \
+    --library-type popular \
+    --mode dry-run \
+    --dir "/music/Lossy/Electronic" \
+    --lossless-root /music/Lossless \
+    --output-dir "/music/mirror-reports/Electronic"
+```
+
+An album is a mirror when the Lossy album at the same relative path has:
+
+- the same disc folders and the same audio file names as the Lossless album, with only the extension different (`.flac` and `.mp3`)
+- identical values for the eight catalog tags (`artist`, `album_artist`, `album`, `title`, `date`, `genre`, `track_number`, `disc_number`) in every paired track. 
+This will:
+
+- Read both libraries from their catalog databases (`catalog.db` in each library root, unless `--lossless-catalog` or `--lossy-catalog` is given). No audio file is opened. The command stops when a catalog is missing, or was built from another folder than the library root
+- List every Lossless album that is not a mirror, with its reasons: `no-lossy-album`, `missing-track`, `extra-track`, `tag-differs`
+- With `--mode live`, replace each of those albums, one at a time:
+    - Refuse the album when the Lossless album holds no FLAC file, or when the Lossy catalog and the Lossy folder disagree on the number of audio files (the catalog is out of date). A refused album is left as it is
+    - Delete the old Lossy album for good, and its rows in the Lossy catalog
+    - Convert the album again from its FLAC files (LAME V0, ID3v2.4 tags carried over from the FLAC file, no cover art), with the same folder path, disc folders, and file names. Copy its `.pdf`, `README.txt`, and `Setlist Info.txt` files. A finished MP3 is left alone, so a run that stopped can be started again: the old album's catalog rows are already gone, so the next run converts the rest
+- Never add an album to Lossless, and never delete a Lossy album that has no Lossless album at its path
+- Write the reports to `--output-dir` (default: the Lossy library root):
+    - `mirror.csv` -- one row per Lossless album that is not a mirror: `album`, `lossless_path`, `lossy_path`, `reason`, `lossless_tracks`, `lossy_tracks`, `missing_tracks` and `extra_tracks` (file names, joined with ` | `), `tag_differences` (each track, and the differing tags), and `notes` (why a live run refused or did not finish the album). After `live`, only the albums that were not finished are left
+    - `mirror_lossy_only_lossless_artist.csv` -- Lossy albums with no Lossless album at the same path, by an artist that Lossless has (the Artist folder name, compared as NFC text): `lossy_path`, `artist`, `track_count`. Nothing is done to them
+    - `mirror_lossy_only_unique_artist.csv` -- the same, for an artist that Lossless does not have
+    - `mirror_done.csv` (live only) -- the albums this run finished
+
+Modes:
+
+- `dry-run` -- compare and write the reports. Nothing changes
+- `live` -- compare, replace every album that is not a mirror, and write the reports of what is left. The command stops with an error at the end when an album was not finished. The console shows one progress bar (albums done, albums total, time remaining) instead of one line per album. Errors print above the bar. The log file lists every album
+
+Arguments:
+
+- `--library-type` -- `popular` (required; `mirror` refuses `classical`)
+- `--mode` -- `dry-run` or `live` (required)
+- `--dir` -- The Lossy folder to work on: the whole Lossy library, or one Super-Genre folder (required). The Lossy root is found from it. With one Super-Genre, only the albums below it are compared
+- `--lossless-root` -- The Lossless library folder (required)
+- `--lossless-catalog` -- The Lossless catalog database (default: `catalog.db` in `--lossless-root`)
+- `--lossy-catalog` -- The Lossy catalog database (default: `catalog.db` in the Lossy library root)
+- `--output-dir` -- Folder for the reports (default: the Lossy library root)
+- `--file-list-out` -- With `--mode live`: write the path of every MP3 the run converted, one per line. Pass it to `cleanup --file-list`
+- `--album-list-out` -- With `--mode live`: write the folder of every album the run converted, one per line. Pass it to `standardize --album-list`
+- `--jobs` -- Tracks converted at the same time (default: 3)
 
 ## Testing
 The codebase includes comprehensive unit tests using pytest. Tests cover:

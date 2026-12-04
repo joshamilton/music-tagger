@@ -16,7 +16,7 @@
 ### stage_disc_number(), stage_track_number(), and rename_track_file() are
 ### the per-file primitives a caller's own live-mode loop uses to apply a
 ### plan's tag_targets/pad_targets: the two stage_* functions mutate an
-### already-open FLAC in place without saving, so a caller can interleave
+### already-open FLAC or MP3 in place without saving, so a caller can interleave
 ### other tag edits (Soloists normalization, whitespace trim, TitleCase)
 ### in the same open-and-save; rename_track_file() renames one track file
 ### on disk to match its (now staged) TrackNumber.
@@ -25,7 +25,10 @@
 ###   - every subfolder of an album is a disc folder named exactly
 ###     "Disc NN", NN zero-padded to the digit width of the highest disc
 ###     number (so a 2-disc set is "Disc 1"/"Disc 2"; a 10-or-more-disc
-###     set is "Disc 01"); no extra text; disc numbers run 1..D
+###     set is "Disc 01"); no extra text; disc numbers run 1..D over the
+###     disc folders that hold audio. A disc folder with no audio is not a
+###     disc: it is deleted (its .cue and .log files with it) unless it holds
+###     a .pdf, which blocks the album
 ###   - DISCNUMBER exists only on a multi-disc set, is numeric, matches
 ###     the disc folder's number and padding, is the same for every track
 ###     in a disc folder, and is present on every track. An "N/total" form
@@ -53,11 +56,16 @@
 ###   Tier 2/3 (only when the album is not blocked): DISCNUMBER set to
 ###     match its folder, strip a stray single-disc DISCNUMBER, drop an
 ###     "N/total" suffix from DISCNUMBER or TRACKNUMBER, per-disc renumber
-###     of numbering that runs continuously across discs, and deletion of a
-###     non-disc subfolder that holds no FLAC/CUE/LOG/PDF.
+###     of numbering that runs continuously across discs, deletion of a
+###     non-disc subfolder that holds no file to keep (audio, or another
+###     extension the library format allows: lossless .flac/.cue/.log/.pdf,
+###     lossy .mp3/.pdf), deletion of a disc folder that holds no audio, and
+###     renumbering the disc folders that hold audio to 1..D when their
+###     numbers have a gap (folder names, DISCNUMBER tags, and CUE/LOG names).
 ###   Tier 4 (never; album stays blocked): a disc folder whose trailing
-###     text may itself be another disc number, gaps, duplicate track
-###     numbers, a non-numeric DISCNUMBER or TRACKNUMBER, a lone disc
+###     text may itself be another disc number, duplicate disc numbers, gaps
+###     or duplicates in track numbers, a disc folder with no audio that
+###     holds a .pdf, a non-numeric DISCNUMBER or TRACKNUMBER, a lone disc
 ###     folder, loose audio, a flattened multi-disc set, a non-disc
 ###     subfolder holding files to keep.
 ################################################################################
@@ -66,19 +74,23 @@
 ### Import packages
 ################################################################################
 
+import logging
 import os
 import re
 import shutil
 import uuid
 from dataclasses import dataclass, field
+from typing import Any, Iterable, Optional
 
+from audio_backend import AudioFile
 from utils import (
-    album_subfolder_keepmap,
     filenames_match,
     get_tag,
     has_untrimmed_whitespace,
     parse_disc_number,
     parse_track_number,
+    prune_excluded_dirs,
+    real_path,
     same_fs_object,
     track_pad_width,
 )
@@ -86,6 +98,8 @@ from utils import (
 ################################################################################
 ### Constants
 ################################################################################
+
+logger = logging.getLogger(__name__)
 
 # A disc folder name that is already canonical: "Disc " + one or more
 # digits, nothing else.
@@ -105,15 +119,13 @@ _COMBINED_LEADING_RE = re.compile(
 )
 _PAREN_WRAPPED_RE = re.compile(r'^[(\[].*[)\]]$')
 
-# A track filename that leads with its number: "07 - Title.flac".
+# A track filename that leads with its number: "07 - Title.flac" (or .mp3).
 _TRACK_FILE_RE = re.compile(r'^(\d+)( - .*)$')
 
 # The "TRACKNUMBER is not padded" reason. A live run pads every album
 # unconditionally, so when this is the only thing wrong with an album it
 # is dropped from the report (see DiscTrackResult / analyze_disc_track).
 _UNPADDED_REASON_PREFIX = "TRACKNUMBER is not padded to "
-
-KEEP_FILE_EXTENSIONS = ('.flac', '.cue', '.log', '.pdf')
 
 ################################################################################
 ### Data classes
@@ -122,23 +134,23 @@ KEEP_FILE_EXTENSIONS = ('.flac', '.cue', '.log', '.pdf')
 @dataclass
 class DiscTrackTrack:
     """
-    One FLAC's disc/track facts, filled by the caller from its own walk.
+    One track's disc/track facts, filled by the caller from its own walk.
 
     Attributes:
-        full_path (str): Absolute path to the FLAC.
-        disc_folder (str or None): Name of the immediate folder the track
+        full_path: Absolute path to the track file (FLAC or MP3).
+        disc_folder: Name of the immediate folder the track
             sits in, relative to the album folder, or None when the track
             is directly in the album folder.
-        discnumber_raw (str or None): DISCNUMBER tag value exactly as
+        discnumber_raw: DISCNUMBER tag value exactly as
             stored (not trimmed), or None/'' when absent.
-        tracknumber_raw (str or None): TRACKNUMBER tag value exactly as
+        tracknumber_raw: TRACKNUMBER tag value exactly as
             stored (not trimmed), or None/'' when absent.
-        file_basename (str): The FLAC's own filename.
+        file_basename: The track file's own filename.
     """
     full_path: str
-    disc_folder: str | None
-    discnumber_raw: str | None
-    tracknumber_raw: str | None
+    disc_folder: Optional[str]
+    discnumber_raw: Optional[str]
+    tracknumber_raw: Optional[str]
     file_basename: str
 
 
@@ -148,17 +160,17 @@ class DiscTrackInput:
     One album's input to analyze_disc_track.
 
     Attributes:
-        album_path (str): Absolute path to the album folder.
-        subfolders (dict): {immediate-subdir-name: holds_keep_file}. The
+        album_path: Absolute path to the album folder.
+        subfolders: {immediate-subdir-name: holds_keep_file}. The
             boolean matters only for non-disc subfolders -- whether the
-            folder contains a FLAC/CUE/LOG/PDF anywhere inside, so live
-            mode knows if deleting it would lose something. See
-            utils.album_subfolder_keepmap.
-        tracks (list): DiscTrackTrack, one per FLAC under the album.
+            folder contains a file to keep anywhere inside, so live mode
+            knows if deleting it would lose something. See
+            utils.scan_album_tree and utils.album_subfolder_keepmap.
+        tracks: DiscTrackTrack, one per track file under the album.
     """
     album_path: str
-    subfolders: dict
-    tracks: list
+    subfolders: dict[str, bool]
+    tracks: list[DiscTrackTrack]
 
 
 @dataclass
@@ -167,43 +179,66 @@ class DiscTrackPlan:
     The corrected state for a --live run.
 
     Attributes:
-        disc_folder_renames (list): (old_name, new_name) for a disc folder
+        disc_folder_renames: (old_name, new_name) for a disc folder
             whose name needs normalizing -- padding, a "CD"/"Disk" prefix,
             or trailing text stripped. The target is always unambiguous
             (never a folder whose trailing text might itself be another
             disc number -- that's manual_subfolders instead), so this is
             safe to apply even on a blocked album.
-        removed_disc_text (list): (old_name, stripped_text) for each disc
+        removed_disc_text: (old_name, stripped_text) for each disc
             folder in disc_folder_renames that lost trailing text; live
             mode logs these at WARNING so a meaningful subtitle is
             recoverable.
-        subfolder_deletions (list): non-disc subfolder names that hold no
-            FLAC/CUE/LOG/PDF -- deleted whole on a --live run when the
-            album is not blocked.
-        manual_subfolders (list): non-disc subfolders that DO hold a
+        renumber_renames: (old_name, new_name) for every disc folder that
+            holds audio whose name changes when the discs are renumbered
+            1..D (the disc numbers have a gap). Tier 2/3: applied instead of
+            disc_folder_renames, and only when the album is not blocked,
+            because the DISCNUMBER tags change with it (see
+            folder_renames_to_apply).
+        subfolder_deletions: non-disc subfolder names that hold no
+            file to keep, and disc folder names that hold no audio and
+            nothing to keep -- deleted whole on a --live run when the
+            album is not blocked, before any rename.
+        manual_subfolders: non-disc subfolders that DO hold a
             keep-list file, or disc folders whose trailing text may name a
             second disc -- these block the album, and are never in
             disc_folder_renames.
-        pad_targets (dict): full_path -> padded TRACKNUMBER string. Tier 1:
+        pad_targets: full_path -> padded TRACKNUMBER string. Tier 1:
             applied on every --live run, even a blocked album.
-        tag_targets (dict): full_path -> {'discnumber': str|None,
+        tag_targets: full_path -> {'discnumber': str|None,
             'tracknumber': str}. Tier 2/3: DISCNUMBER set/strip and
             per-disc renumbering, applied only when the album is not
             blocked. A None discnumber means "remove the tag".
-        blocked (bool): True when something manual (a gap or duplicate in a
-            track sequence, a lone disc folder, loose audio, a flattened
+        blocked: True when something manual (a duplicate disc number, a gap
+            or duplicate in a track sequence, a disc folder with no audio
+            that holds a .pdf, a lone disc folder, loose audio, a flattened
             multi-disc set, a non-numeric DISCNUMBER or TRACKNUMBER, mixed
             DISCNUMBER within a disc, a missing DISCNUMBER, a non-disc
             subfolder holding files to keep) means live mode must apply
             Tier 1 only and leave the rest for a human.
     """
-    disc_folder_renames: list = field(default_factory=list)
-    removed_disc_text: list = field(default_factory=list)
-    subfolder_deletions: list = field(default_factory=list)
-    manual_subfolders: list = field(default_factory=list)
-    pad_targets: dict = field(default_factory=dict)
-    tag_targets: dict = field(default_factory=dict)
+    disc_folder_renames: list[tuple[str, str]] = field(default_factory=list)
+    renumber_renames: list[tuple[str, str]] = field(default_factory=list)
+    removed_disc_text: list[tuple[str, str]] = field(default_factory=list)
+    subfolder_deletions: list[str] = field(default_factory=list)
+    manual_subfolders: list[str] = field(default_factory=list)
+    pad_targets: dict[str, str] = field(default_factory=dict)
+    tag_targets: dict[str, dict[str, Optional[str]]] = field(default_factory=dict)
     blocked: bool = False
+
+    def folder_renames_to_apply(self) -> list[tuple[str, str]]:
+        """
+        The disc folder renames a --live run applies: the renumbering when
+        the album is not blocked and has one (it covers every disc folder
+        whose name changes, so it replaces disc_folder_renames), else
+        disc_folder_renames (Tier 1, safe on a blocked album).
+
+        Returns:
+            (old_name, new_name) pairs.
+        """
+        if not self.blocked and self.renumber_renames:
+            return self.renumber_renames
+        return self.disc_folder_renames
 
 
 @dataclass
@@ -212,30 +247,30 @@ class DiscTrackResult:
     analyze_disc_track's return.
 
     Attributes:
-        flag_reasons (list): reasons for the dry-run report. The
+        flag_reasons: reasons for the dry-run report. The
             "TRACKNUMBER is not padded" reason is dropped from this list
             when it is the *only* thing wrong with the album -- a live run
             pads unconditionally, so a standalone padding row is noise
             (see needs_padding).
-        plan (DiscTrackPlan): the corrections a --live run applies.
-        needs_padding (bool): True when any track number needs padding,
+        plan: the corrections a --live run applies.
+        needs_padding: True when any track number needs padding,
             whether or not that reason survived into flag_reasons -- for a
             "N albums need a live pass" count in the run summary.
-        disc_labels (dict): {current_disc_subfolder_name: canonical
+        disc_labels: {current_disc_subfolder_name: canonical
             "Disc N"} for every disc-like subfolder of the album. Consumed
             by the CUE/LOG rename (cue_log.plan_cue_log); empty for a
             single-disc album.
     """
-    flag_reasons: list = field(default_factory=list)
+    flag_reasons: list[str] = field(default_factory=list)
     plan: DiscTrackPlan = field(default_factory=DiscTrackPlan)
     needs_padding: bool = False
-    disc_labels: dict = field(default_factory=dict)
+    disc_labels: dict[str, str] = field(default_factory=dict)
 
 ################################################################################
 ### Helpers
 ################################################################################
 
-def disc_pad_width(numbers):
+def disc_pad_width(numbers: Iterable[Any]) -> int:
     """
     Zero-pad width for a set of disc numbers: len(str(highest number)),
     minimum 1. The same rule utils.track_pad_width uses for track numbers.
@@ -244,7 +279,7 @@ def disc_pad_width(numbers):
         numbers: Iterable of ints (non-ints and bools are ignored).
 
     Returns:
-        int: Digits to pad disc numbers to (1 when there are none).
+        Digits to pad disc numbers to (1 when there are none).
     """
     values = [n for n in numbers if isinstance(n, int) and not isinstance(n, bool)]
     if not values:
@@ -252,12 +287,21 @@ def disc_pad_width(numbers):
     return len(str(max(values)))
 
 
-def strict_disc_name(number, width):
-    """Canonical disc folder name: "Disc " + number zero-padded to width."""
+def strict_disc_name(number: int, width: int) -> str:
+    """
+    Canonical disc folder name: "Disc " + number zero-padded to width.
+
+    Args:
+        number: The disc number.
+        width: Digits to pad to.
+
+    Returns:
+        The folder name, e.g. "Disc 02".
+    """
     return f"Disc {str(number).zfill(width)}"
 
 
-def _looks_like_combined_disc(trailing):
+def _looks_like_combined_disc(trailing: str) -> bool:
     """
     True when a disc folder's trailing text might name a second disc
     ("Disc 1 - 2", "Disc 1 & 2", "Disc 1 Disc 2") rather than being a
@@ -285,7 +329,11 @@ def _looks_like_combined_disc(trailing):
     return bool(re.fullmatch(r'\d{1,2}', rest))
 
 
-def build_disc_track_input(album_path, track_records, subfolders=None):
+def build_disc_track_input(
+    album_path: str,
+    track_records: list[dict[str, Any]],
+    subfolders: dict[str, bool],
+) -> DiscTrackInput:
     """
     Build a DiscTrackInput for one album.
 
@@ -294,16 +342,17 @@ def build_disc_track_input(album_path, track_records, subfolders=None):
     'discnumber', 'tracknumber', 'file_basename' -- the normalized shape
     both libraries produce from their own album walk.
 
-    subfolders: the {name: holds_keep_file} map from utils.scan_album_tree,
-    when the caller already walked the tree. None falls back to a fresh
-    utils.album_subfolder_keepmap listing.
+    subfolders: the {name: holds_keep_file} map from utils.scan_album_tree
+    (when the caller already walked the tree) or
+    utils.album_subfolder_keepmap. Either one takes the library format,
+    which decides which files keep a subfolder from being deleted.
 
     Returns:
-        DiscTrackInput
+        The album's input to analyze_disc_track.
     """
     return DiscTrackInput(
         album_path=album_path,
-        subfolders=album_subfolder_keepmap(album_path) if subfolders is None else subfolders,
+        subfolders=subfolders,
         tracks=[
             DiscTrackTrack(
                 full_path=record.get('full_path', ''),
@@ -317,17 +366,23 @@ def build_disc_track_input(album_path, track_records, subfolders=None):
     )
 
 
-def _tag_target(plan, full_path, key, value):
+def _tag_target(plan: DiscTrackPlan, full_path: str, key: str, value: Optional[str]) -> None:
     """Record a Tier 2/3 tag target (applied only when not blocked)."""
     plan.tag_targets.setdefault(full_path, {})[key] = value
 
 
-def _disc_numeric(raw):
+def _disc_numeric(raw: Optional[str]) -> Optional[str]:
     """
     The plain disc number a DISCNUMBER value denotes: its digits, or the
     numerator of an "N/total" form ("1/2" -> "1"). None when the value is
     not numeric at all. Mirrors how utils.parse_track_number reads a
     "7/12" TRACKNUMBER.
+
+    Args:
+        raw: A raw DISCNUMBER value.
+
+    Returns:
+        The disc number as digits, or None.
     """
     text = (raw or '').strip()
     if text.isdigit():
@@ -339,16 +394,16 @@ def _disc_numeric(raw):
 ### Analyze
 ################################################################################
 
-def analyze_disc_track(data):
+def analyze_disc_track(data: DiscTrackInput) -> DiscTrackResult:
     """
     Check one album's disc folders and DISCNUMBER / TRACKNUMBER tags.
 
     Args:
-        data (DiscTrackInput): the album's disc folders and per-track tags.
+        data: the album's disc folders and per-track tags.
 
     Returns:
-        DiscTrackResult: flag_reasons (empty when the album is compliant)
-            and a DiscTrackPlan for --live mode.
+        flag_reasons (empty when the album is compliant) and a
+        DiscTrackPlan for --live mode.
     """
     result = DiscTrackResult()
     reasons = result.flag_reasons
@@ -361,14 +416,29 @@ def analyze_disc_track(data):
         if number is not None:
             disc_like[name] = number
 
+    # A disc folder with no audio is not a disc: take it out of disc_like
+    # (and out of the subfolders checked below) before anything is numbered.
+    subfolders = _handle_discs_without_audio(data, disc_like, reasons, plan)
+
     multi_disc = len(disc_like) >= 2
     width = disc_pad_width(disc_like.values())
     result.disc_labels = {
         name: strict_disc_name(number, width) for name, number in disc_like.items()
     }
 
-    _check_subfolders(data.subfolders, disc_like, width, reasons, plan)
-    _check_disc_sequence(disc_like, reasons, plan)
+    _check_subfolders(subfolders, disc_like, width, reasons, plan)
+    duplicate_discs = _check_disc_sequence(disc_like, reasons, plan)
+
+    # Discs whose numbers have a gap are renumbered 1..D. The DISCNUMBER and
+    # TRACKNUMBER checks below then work from the new numbers, so the tag
+    # targets they write are the post-renumbering values.
+    renumbered = None if duplicate_discs else _plan_renumbering(disc_like, reasons, plan)
+    if renumbered:
+        disc_like = renumbered
+        width = disc_pad_width(renumbered.values())
+        result.disc_labels = {
+            name: strict_disc_name(number, width) for name, number in renumbered.items()
+        }
 
     if len(disc_like) == 1:
         reasons.append(
@@ -377,7 +447,9 @@ def analyze_disc_track(data):
         plan.blocked = True
 
     _check_whitespace(tracks, reasons)
-    by_folder = _check_discnumber(tracks, disc_like, width, multi_disc, reasons, plan)
+    by_folder = _check_discnumber(
+        tracks, disc_like, width, multi_disc, reasons, plan, renumbered=bool(renumbered)
+    )
     _check_tracknumber(tracks, by_folder, disc_like, multi_disc, reasons, plan)
 
     result.needs_padding = bool(plan.pad_targets)
@@ -390,7 +462,13 @@ def analyze_disc_track(data):
     return result
 
 
-def _check_subfolders(subfolders, disc_like, width, reasons, plan):
+def _check_subfolders(
+    subfolders: dict[str, bool],
+    disc_like: dict[str, int],
+    width: int,
+    reasons: list[str],
+    plan: DiscTrackPlan,
+) -> None:
     """Every subfolder must be a canonical "Disc NN"."""
     for name in sorted(subfolders):
         number = disc_like.get(name)
@@ -406,8 +484,8 @@ def _check_subfolders(subfolders, disc_like, width, reasons, plan):
                 plan.blocked = True
             else:
                 reasons.append(
-                    f"subfolder '{name}' is not a disc folder (no FLAC/CUE/LOG/PDF "
-                    f"inside); will delete"
+                    f"subfolder '{name}' is not a disc folder (no audio or other "
+                    f"files to keep inside); will delete"
                 )
                 plan.subfolder_deletions.append(name)
             continue
@@ -436,24 +514,117 @@ def _check_subfolders(subfolders, disc_like, width, reasons, plan):
             plan.removed_disc_text.append((name, trailing))
 
 
-def _check_disc_sequence(disc_like, reasons, plan):
-    """Disc numbers must run 1..D with no gaps or duplicates."""
-    if not disc_like:
-        return
+def _handle_discs_without_audio(
+    data: DiscTrackInput,
+    disc_like: dict[str, int],
+    reasons: list[str],
+    plan: DiscTrackPlan,
+) -> dict[str, bool]:
+    """
+    A disc folder that holds no audio is not a disc. Remove each such folder
+    from disc_like (in place) and plan what happens to it:
+      - nothing but .cue/.log files, or nothing at all: delete it (Tier 2/3,
+        with the other subfolder deletions);
+      - a .pdf or another keep file other than .cue/.log: block the album,
+        because deleting the file cannot be undone.
+
+    Does nothing when no disc folder holds audio (loose audio, or an album
+    with no audio at all): the other checks report that.
+
+    Args:
+        data: The album's disc folders and tracks.
+        disc_like: {disc folder name: number}; modified in place.
+        reasons: The flag reasons; appended to.
+        plan: The album's plan; modified in place.
+
+    Returns:
+        The album's subfolders without the disc folders handled here.
+    """
+    subfolders = dict(data.subfolders)
+    audio_folders = {t.disc_folder for t in data.tracks if t.disc_folder in disc_like}
+    if not audio_folders:
+        return subfolders
+
+    for name in sorted(n for n in disc_like if n not in audio_folders):
+        del disc_like[name]
+        subfolders.pop(name, None)
+        if data.subfolders.get(name, True):
+            reasons.append(
+                f"disc folder '{name}' holds no audio but holds a file to keep; "
+                f"move it out and remove the folder"
+            )
+            plan.manual_subfolders.append(name)
+            plan.blocked = True
+        else:
+            reasons.append(
+                f"disc folder '{name}' holds no audio and nothing to keep but .cue/.log "
+                f"files, if any, so it will be deleted"
+            )
+            plan.subfolder_deletions.append(name)
+    return subfolders
+
+
+def _check_disc_sequence(disc_like: dict[str, int], reasons: list[str], plan: DiscTrackPlan) -> bool:
+    """
+    Two disc folders must not share a disc number (a gap is not a problem:
+    _plan_renumbering closes it).
+
+    Args:
+        disc_like: {disc folder name: number} of the discs that hold audio.
+        reasons: The flag reasons; appended to.
+        plan: The album's plan; modified in place.
+
+    Returns:
+        True when a disc number is used twice (the album is blocked).
+    """
     numbers = sorted(disc_like.values())
     if len(set(numbers)) != len(numbers):
         duplicates = sorted({n for n in numbers if numbers.count(n) > 1})
         reasons.append(f"duplicate disc numbers among folders: {duplicates}")
         plan.blocked = True
-        return
-    if numbers != list(range(1, len(numbers) + 1)):
-        reasons.append(
-            f"disc numbers are not contiguous 1..{len(numbers)}: {numbers}"
-        )
-        plan.blocked = True
+        return True
+    return False
 
 
-def _check_whitespace(tracks, reasons):
+def _plan_renumbering(
+    disc_like: dict[str, int], reasons: list[str], plan: DiscTrackPlan
+) -> Optional[dict[str, int]]:
+    """
+    Plan renumbering the disc folders that hold audio to 1..D, keeping their
+    order, when their numbers are not already 1..D. Records the folder
+    renames in plan.renumber_renames (final canonical names, padded to the
+    width of D).
+
+    Args:
+        disc_like: {disc folder name: number} of the discs that hold audio,
+            with no duplicate number.
+        reasons: The flag reasons; appended to.
+        plan: The album's plan; modified in place.
+
+    Returns:
+        {disc folder name: new number}, or None when no renumbering is needed
+        (the numbers are already 1..D, or there are fewer than two discs).
+    """
+    numbers = sorted(disc_like.values())
+    if len(numbers) < 2 or numbers == list(range(1, len(numbers) + 1)):
+        return None
+
+    ordered = sorted(disc_like, key=lambda name: disc_like[name])
+    renumbered = {name: position for position, name in enumerate(ordered, start=1)}
+    width = disc_pad_width(renumbered.values())
+    plan.renumber_renames = [
+        (name, strict_disc_name(number, width))
+        for name, number in renumbered.items()
+        if name != strict_disc_name(number, width)
+    ]
+    reasons.append(
+        f"disc numbers are not contiguous 1..{len(numbers)}: {numbers}; "
+        f"the discs will be renumbered 1..{len(numbers)}"
+    )
+    return renumbered
+
+
+def _check_whitespace(tracks: list[DiscTrackTrack], reasons: list[str]) -> None:
     """Leading/trailing whitespace on a raw DISCNUMBER / TRACKNUMBER value."""
     total = len(tracks)
     for label, attr in (('DISCNUMBER', 'discnumber_raw'), ('TRACKNUMBER', 'tracknumber_raw')):
@@ -467,11 +638,23 @@ def _check_whitespace(tracks, reasons):
             )
 
 
-def _check_discnumber(tracks, disc_like, width, multi_disc, reasons, plan):
+def _check_discnumber(
+    tracks: list[DiscTrackTrack],
+    disc_like: dict[str, int],
+    width: int,
+    multi_disc: bool,
+    reasons: list[str],
+    plan: DiscTrackPlan,
+    renumbered: bool = False,
+) -> dict[str, list[DiscTrackTrack]]:
     """
     Check DISCNUMBER against the multi-disc rules. Returns the by-folder
     grouping (disc folder name -> [tracks]) so the track-number check can
     reuse it.
+
+    disc_like and width hold the numbers the discs will have after the run;
+    when renumbered is True those differ from the folder names on disk, so a
+    changed DISCNUMBER is reported as part of the renumbering.
     """
     total = len(tracks)
     present = [t for t in tracks if (t.discnumber_raw or '').strip()]
@@ -506,13 +689,24 @@ def _check_discnumber(tracks, disc_like, width, multi_disc, reasons, plan):
         return by_folder
 
     missing = [t for t in tracks if not (t.discnumber_raw or '').strip()]
-    if missing:
+    loose = sorted(t.file_basename for t in tracks if t.disc_folder not in disc_like)
+    if missing and len(missing) == total and not loose:
+        # No track has a DISCNUMBER and every track sits in a disc folder: the
+        # folder name says which disc each track is on, so write it.
+        reasons.append(
+            f"DISCNUMBER missing on all {total} track(s) of a multi-disc album; "
+            f"it will be set from the disc folder"
+        )
+        for folder, group in by_folder.items():
+            expected_tag = str(disc_like[folder]).zfill(width)
+            for track in group:
+                _tag_target(plan, track.full_path, 'discnumber', expected_tag)
+    elif missing:
         reasons.append(
             f"DISCNUMBER missing on {len(missing)} of {total} track(s) of a multi-disc album"
         )
         plan.blocked = True
 
-    loose = sorted(t.file_basename for t in tracks if t.disc_folder not in disc_like)
     if loose:
         reasons.append(
             f"{len(loose)} track(s) are not inside a disc folder on a multi-disc "
@@ -537,17 +731,29 @@ def _check_discnumber(tracks, disc_like, width, multi_disc, reasons, plan):
         expected_tag = str(disc_like[folder]).zfill(width)
         raw_forms = sorted({t.discnumber_raw.strip() for t in present_in_group})
         if raw_forms != [expected_tag]:
-            reasons.append(
-                f"disc folder '{folder}': DISCNUMBER {' | '.join(raw_forms)} does not "
-                f"match the folder (expected '{expected_tag}')"
-            )
+            if renumbered:
+                reasons.append(
+                    f"disc folder '{folder}': DISCNUMBER {' | '.join(raw_forms)} will be "
+                    f"set to '{expected_tag}' to match the renumbered folder"
+                )
+            else:
+                reasons.append(
+                    f"disc folder '{folder}': DISCNUMBER {' | '.join(raw_forms)} does not "
+                    f"match the folder (expected '{expected_tag}')"
+                )
             for track in group:
                 _tag_target(plan, track.full_path, 'discnumber', expected_tag)
 
     return by_folder
 
 
-def _check_single_disc_discnumber(tracks, present, total, reasons, plan):
+def _check_single_disc_discnumber(
+    tracks: list[DiscTrackTrack],
+    present: list[DiscTrackTrack],
+    total: int,
+    reasons: list[str],
+    plan: DiscTrackPlan,
+) -> None:
     """
     An album with no disc folders carries DISCNUMBER on some tracks. Decide
     whether that is a stray tag to strip, or the fingerprint of a
@@ -591,7 +797,14 @@ def _check_single_disc_discnumber(tracks, present, total, reasons, plan):
     plan.blocked = True
 
 
-def _check_tracknumber(tracks, by_folder, disc_like, multi_disc, reasons, plan):
+def _check_tracknumber(
+    tracks: list[DiscTrackTrack],
+    by_folder: dict[str, list[DiscTrackTrack]],
+    disc_like: dict[str, int],
+    multi_disc: bool,
+    reasons: list[str],
+    plan: DiscTrackPlan,
+) -> None:
     """
     Check TRACKNUMBER format, per-disc 1..N contiguity, and padding.
 
@@ -739,10 +952,15 @@ def _check_tracknumber(tracks, by_folder, disc_like, multi_disc, reasons, plan):
 ### Apply (the only filesystem-touching part of this module)
 ################################################################################
 
-def apply_disc_folder_renames(album_path, plan):
+def apply_disc_folder_renames(album_path: str, plan: DiscTrackPlan) -> list[str]:
     """
     Rename disc folders to canonical "Disc N" (two-phase, so a "Disc 01"
-    <-> "Disc 1" swap works). Opens no FLAC.
+    <-> "Disc 1" swap, or a shift such as 14 -> 13 and 15 -> 14, works).
+    Opens no audio file. The renames are plan.folder_renames_to_apply():
+    the renumbering when the album is not blocked and has one, else
+    plan.disc_folder_renames. When the album is not blocked, call
+    apply_subfolder_deletions first, so a folder that is about to be
+    deleted does not occupy a target name.
 
     Safe even on a blocked album: plan.disc_folder_renames only ever holds
     a folder whose target name is unambiguous -- padding fixed, or a
@@ -750,26 +968,46 @@ def apply_disc_folder_renames(album_path, plan):
     trailing text might itself be another disc number ("Disc 1 - 2",
     "Disc 1 Disc 2") is routed to plan.manual_subfolders instead and never
     appears here, so this never depends on resolving whatever else is
-    blocking the album (a gap in the disc sequence, a DISCNUMBER that
-    doesn't match its folder, a lone disc folder).
+    blocking the album (a duplicate disc number, a DISCNUMBER that
+    doesn't match its folder, a lone disc folder). The renumbering is not
+    safe on a blocked album (the DISCNUMBER tags are not rewritten), so it
+    is not applied there.
+
+    Args:
+        album_path: The album folder.
+        plan: The album's DiscTrackPlan.
 
     Returns:
-        list: error message strings (empty on full success).
+        Error message strings (empty on full success).
     """
-    return _apply_disc_folder_renames(album_path, plan.disc_folder_renames)
+    return _apply_disc_folder_renames(album_path, plan.folder_renames_to_apply())
 
 
-def apply_subfolder_deletions(album_path, plan):
+def apply_subfolder_deletions(album_path: str, plan: DiscTrackPlan) -> list[str]:
     """
-    Delete the non-disc subfolders in plan.subfolder_deletions (already
-    confirmed to hold no FLAC/CUE/LOG/PDF). Not called for a blocked album.
+    Delete the subfolders in plan.subfolder_deletions: non-disc subfolders
+    and disc folders that hold no audio (already confirmed to hold no file
+    to keep; a disc folder may still hold .cue and .log files, which are
+    logged at WARNING before the folder goes). Not called for a blocked
+    album. Call it before apply_disc_folder_renames.
+
+    Args:
+        album_path: The album folder.
+        plan: The album's DiscTrackPlan.
 
     Returns:
-        list: error message strings (empty on full success).
+        Error message strings (empty on full success).
     """
     errors = []
     for name in plan.subfolder_deletions:
         target = os.path.join(album_path, name)
+        deleted_files = []
+        for _dirpath, dirnames, filenames in os.walk(target):
+            prune_excluded_dirs(dirnames)
+            deleted_files.extend(filenames)
+        deleted_files.sort()
+        if deleted_files:
+            logger.warning(f"{target}: deleting folder with files: {', '.join(deleted_files)}")
         try:
             shutil.rmtree(target)
         except OSError as e:
@@ -777,18 +1015,17 @@ def apply_subfolder_deletions(album_path, plan):
     return errors
 
 
-def stage_disc_number(audio, target):
+def stage_disc_number(audio: AudioFile, target: Optional[str]) -> bool:
     """
-    Force an open FLAC's DiscNumber tag to `target` in place, or strip it
+    Force an open file's DiscNumber tag to `target` in place, or strip it
     when `target` is None. Does not save.
 
     Args:
-        audio: An open mutagen FLAC.
-        target (str|None): Zero-padded disc number to write, or None to
-            remove the tag.
+        audio: An open FLAC or MP3.
+        target: Zero-padded disc number to write, or None to remove the tag.
 
     Returns:
-        bool: True if the tag was changed.
+        True if the tag was changed.
     """
     current = get_tag(audio, 'DiscNumber')
     if target is None:
@@ -803,17 +1040,17 @@ def stage_disc_number(audio, target):
     return True
 
 
-def stage_track_number(audio, target):
+def stage_track_number(audio: AudioFile, target: Optional[str]) -> bool:
     """
-    Force an open FLAC's TrackNumber tag to `target` in place. Does not save.
+    Force an open file's TrackNumber tag to `target` in place. Does not save.
 
     Args:
-        audio: An open mutagen FLAC.
-        target (str|None): Zero-padded track number to write, or None to
-            leave the tag untouched (track number missing or unparseable).
+        audio: An open FLAC or MP3.
+        target: Zero-padded track number to write, or None to leave the tag
+            untouched (track number missing or unparseable).
 
     Returns:
-        bool: True if the tag was changed.
+        True if the tag was changed.
     """
     if target is None:
         return False
@@ -824,7 +1061,26 @@ def stage_track_number(audio, target):
     return True
 
 
-def rename_track_file(path, padded_number):
+def renumbered_track_file_name(name: str, number: str) -> Optional[str]:
+    """
+    Give a track file name a new leading number ("07 - Title.flac" with
+    "007" gives "007 - Title.flac"). Only the digits before the first " - "
+    are changed.
+
+    Args:
+        name: The track file's own name (no folder).
+        number: The number the name should start with.
+
+    Returns:
+        The new name, or None when the name is not "<digits> - ...".
+    """
+    match = _TRACK_FILE_RE.match(name)
+    if not match:
+        return None
+    return f"{number}{match.group(2)}"
+
+
+def rename_track_file(path: str, padded_number: str) -> Optional[str]:
     """
     Rename a track file so its leading number matches the padded
     TrackNumber tag ("07 - Title.flac" -> "007 - Title.flac"). Only the
@@ -832,21 +1088,22 @@ def rename_track_file(path, padded_number):
     "<digits> - ..." is left alone.
 
     Args:
-        path (str): Current path to the track file.
-        padded_number (str): Zero-padded track number to use as the prefix.
+        path: Current path to the track file.
+        padded_number: Zero-padded track number to use as the prefix.
 
     Returns:
-        str or None: An error message, or None on success / nothing to do.
+        An error message, or None on success / nothing to do.
     """
     directory, name = os.path.split(path)
-    match = _TRACK_FILE_RE.match(name)
-    if not match:
+    new_name = renumbered_track_file_name(name, padded_number)
+    if new_name is None:
         return None
-    new_name = f"{padded_number}{match.group(2)}"
     if filenames_match(name, new_name):
         return None
     dest = os.path.join(directory, new_name)
-    if os.path.exists(dest):
+    # real_path: the new name can be NFC text while the mount lists an
+    # existing entry as NFD, so test every form before os.rename.
+    if real_path(dest) is not None:
         return f"cannot rename track file, target already exists: {dest}"
     try:
         os.rename(path, dest)
@@ -855,11 +1112,18 @@ def rename_track_file(path, padded_number):
     return None
 
 
-def _apply_disc_folder_renames(album_path, renames):
+def _apply_disc_folder_renames(album_path: str, renames: list[tuple[str, str]]) -> list[str]:
     """
     Two-phase rename of disc folders that share album_path as their parent,
     via temporary names, so "Disc 01" -> "Disc 1" and "Disc 02" -> "Disc 2"
     can swap past each other. Mirrors standardize._apply_renames_in_parent.
+
+    Args:
+        album_path: The album folder.
+        renames: (old_name, new_name) per disc folder.
+
+    Returns:
+        Error message strings (empty on full success).
     """
     renames = [(old, new) for old, new in renames if old != new]
     if not renames:
@@ -872,20 +1136,21 @@ def _apply_disc_folder_renames(album_path, renames):
     moving = {old for old, _new in renames}
     for old, new in renames:
         dest = os.path.join(album_path, new)
-        if not os.path.exists(dest) or new in moving:
+        existing_dest = real_path(dest)
+        if existing_dest is None or new in moving:
             continue
         # On a case-insensitive share, dest can "exist" only because it
         # resolves back to this row's own source (e.g. "DIsc 1" -> "Disc
         # 1") -- that's a case-only rename, not a real collision.
-        src = os.path.join(album_path, old)
-        if same_fs_object(src, dest):
+        src = real_path(os.path.join(album_path, old)) or os.path.join(album_path, old)
+        if same_fs_object(src, existing_dest):
             continue
         return [f"{album_path}: disc rename target already exists: {dest}"]
 
     errors = []
     staged = []
     for old, new in renames:
-        src = os.path.join(album_path, old)
+        src = real_path(os.path.join(album_path, old)) or os.path.join(album_path, old)
         if not os.path.isdir(src):
             errors.append(f"missing disc folder: {src}")
             continue

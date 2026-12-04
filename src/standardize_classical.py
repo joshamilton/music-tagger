@@ -12,26 +12,39 @@
 ### Import packages
 ################################################################################
 
+import argparse
 import logging
 import os
-from collections import Counter, namedtuple
+from collections import Counter
+from typing import Any, NamedTuple, Optional, Sequence
 
-from mutagen.flac import FLAC
 
 from cue_log import apply_cue_log, plan_cue_log
+# NFCFLAC is a mutagen FLAC that writes every tag value as NFC; the name FLAC
+# is kept so the rest of this module and its tests read as before.
+from audio_backend import AudioFile, NFCFLAC as FLAC
 from disc_track import (
+    DiscTrackPlan,
+    DiscTrackResult,
     analyze_disc_track,
     apply_disc_folder_renames,
     apply_subfolder_deletions,
     build_disc_track_input,
     rename_track_file,
+    renumbered_track_file_name,
     stage_disc_number,
     stage_track_number,
 )
 from retag import RetagGroup, RetagKind
 import retag
-from schema import get_schema
-from standardize import SHARED_FIELDNAMES, read_report_file_list, resolve_album_list, write_report_csv
+from schema import get_schema, resolve_library_format
+from standardize import (
+    SHARED_FIELDNAMES,
+    read_report_file_list,
+    report_path,
+    resolve_album_list,
+    write_report_csv,
+)
 from tag_normalize import (
     collapse_multivalue_tags,
     normalize_name_list_field,
@@ -40,6 +53,8 @@ from tag_normalize import (
 )
 from utils import (
     ALBUM_MILESTONE_INTERVAL,
+    MAX_TRACK_NAME_BYTES,
+    album_subfolder_keepmap,
     earliest_year,
     filenames_match,
     get_tag,
@@ -47,6 +62,7 @@ from utils import (
     map_albums,
     prune_excluded_dirs,
     rename_within,
+    shortened_track_file_name,
     sanitize_path_component,
 )
 
@@ -63,6 +79,10 @@ CLASSICAL_EXTRA_FIELDNAMES = [
 ]
 
 CLASSICAL_FIELDNAMES = SHARED_FIELDNAMES + CLASSICAL_EXTRA_FIELDNAMES
+
+# The classical library is lossless only (config/library-schema.yml): FLAC
+# files, and the lossless list of files that keep a subfolder.
+CLASSICAL_FORMAT = resolve_library_format('classical', None)
 
 # Minimum columns that identify a --file-list CSV as the main report
 # (as opposed to one of the bulk-retag companion CSVs).
@@ -82,20 +102,27 @@ CLASSICAL_TRIM_KEYS = [
 #                 flag (nothing the live run managed to fix)
 #   uniques     - unique Album/Orchestra/Conductor/Soloist sets for the
 #                 companion CSVs written next to the review report
-LiveResult = namedtuple('LiveResult', ['errors', 'review_rows', 'uniques'])
+class LiveResult(NamedTuple):
+    """What a live standardize pass returns; see the comment above."""
+    errors: list[str]
+    review_rows: list[dict[str, str]]
+    uniques: dict[str, set[str]]
 
 ################################################################################
 ### Tag helpers
 ################################################################################
 
-def _read_naming_tags(audio):
+def _read_naming_tags(audio: AudioFile) -> dict[str, Optional[str]]:
     """
     Read the tags analyze_one_album, CUE/LOG naming, and bulk retagging
     need from one FLAC.
 
+    Args:
+        audio: An open FLAC.
+
     Returns:
-        dict: keys year, album, orchestra, conductor, soloists, composer,
-            arranger, genre.
+        Keys year, album, orchestra, conductor, soloists, composer,
+        arranger, genre.
     """
     return {
         'year': get_tag(audio, 'Year Recorded'),
@@ -109,12 +136,15 @@ def _read_naming_tags(audio):
     }
 
 
-def collect_track_tags(album_path):
+def collect_track_tags(album_path: str) -> list[dict[str, Optional[str]]]:
     """
     Collect tag dicts for every FLAC under album_path (including disc children).
 
+    Args:
+        album_path: The album folder.
+
     Returns:
-        list: Dicts with keys year, album, orchestra, conductor, soloists.
+        Dicts with keys year, album, orchestra, conductor, soloists.
     """
     tracks = []
     for dirpath, dirnames, filenames in os.walk(album_path):
@@ -131,12 +161,20 @@ def collect_track_tags(album_path):
     return tracks
 
 
-def collect_track_tags_and_disc_records(album_path):
+def collect_track_tags_and_disc_records(
+    album_path: str,
+) -> tuple[list[dict[str, Optional[str]]], list[dict[str, Any]]]:
     """
     One read-only walk of album_path returning both:
       - track_tags: the dicts collect_track_tags returns
       - disc_records: per-track dicts (full_path, disc_folder, discnumber,
         tracknumber, file_basename) for disc_track.build_disc_track_input
+
+    Args:
+        album_path: The album folder.
+
+    Returns:
+        (track_tags, disc_records).
     """
     track_tags = []
     disc_records = []
@@ -159,6 +197,7 @@ def collect_track_tags_and_disc_records(album_path):
                 'discnumber': get_tag(audio, 'DiscNumber') or '',
                 'tracknumber': get_tag(audio, 'TrackNumber', 'tracknumber') or '',
                 'file_basename': name,
+                'title': get_tag(audio, 'Title') or '',
             })
     return track_tags, disc_records
 
@@ -166,10 +205,16 @@ def collect_track_tags_and_disc_records(album_path):
 ### Name formatting (Soloists / Conductor / performance info)
 ################################################################################
 
-def most_common_or_tie(values):
+def most_common_or_tie(values: Sequence[Optional[str]]) -> tuple[Optional[str], bool]:
     """
     Return (chosen, tied) for non-empty values.
     tied is True if the top two counts are equal.
+
+    Args:
+        values: Observed values; empty ones are ignored.
+
+    Returns:
+        (chosen, tied); chosen is None when there are no values.
     """
     cleaned = [v for v in values if v]
     if not cleaned:
@@ -181,15 +226,20 @@ def most_common_or_tie(values):
     return ranked[0][0], False
 
 
-def resolve_album_title(track_tags):
+def resolve_album_title(
+    track_tags: Sequence[dict[str, Optional[str]]],
+) -> tuple[Optional[str], Optional[str]]:
     """
     Resolve an album's Album tag to a single title.
 
+    Args:
+        track_tags: One tag dict per track.
+
     Returns:
-        tuple: (title, reason). title is the most common non-empty Album
-            value; it is None when the tag cannot be resolved, and reason
-            then says why ("missing Album", "conflicting Album titles
-            across tracks", or "tie for most common Album").
+        (title, reason). title is the most common non-empty Album value;
+        it is None when the tag cannot be resolved, and reason then says
+        why ("missing Album", "conflicting Album titles across tracks",
+        or "tie for most common Album").
     """
     albums = [t.get('album') for t in track_tags]
     album_chosen, album_tie = most_common_or_tie(albums)
@@ -203,14 +253,30 @@ def resolve_album_title(track_tags):
     return album_chosen, None
 
 
-def join_observed(values):
-    """Pipe-join unique non-empty observed values (sorted)."""
+def join_observed(values: Sequence[Optional[str]]) -> str:
+    """
+    Pipe-join unique non-empty observed values (sorted).
+
+    Args:
+        values: Observed values.
+
+    Returns:
+        The unique non-empty values, sorted and joined with '|'.
+    """
     unique = sorted({v for v in values if v})
     return '|'.join(unique)
 
 
-def flip_to_first_last(name):
-    """Convert 'Last, First' to 'First Last' when there is a single comma."""
+def flip_to_first_last(name: str) -> str:
+    """
+    Convert 'Last, First' to 'First Last' when there is a single comma.
+
+    Args:
+        name: A personal name.
+
+    Returns:
+        The name in 'First Last' form, or unchanged.
+    """
     name = name.strip()
     if name.count(',') == 1:
         last, first = [p.strip() for p in name.split(',', 1)]
@@ -219,21 +285,35 @@ def flip_to_first_last(name):
     return name
 
 
-def last_name_key(display_name):
-    """Sort key: last whitespace token, case-insensitive."""
+def last_name_key(display_name: str) -> str:
+    """
+    Sort key: last whitespace token, case-insensitive.
+
+    Args:
+        display_name: A name in 'First Last' form.
+
+    Returns:
+        The casefolded last word.
+    """
     parts = display_name.strip().split()
     if not parts:
         return ''
     return parts[-1].casefold()
 
 
-def format_soloists(soloists_raw):
+def format_soloists(soloists_raw: Optional[str]) -> Optional[str]:
     """
     Format a Soloists field:
     - Split on ';'
     - Flip Last, First -> First Last
     - Sort alphabetically by last name
     - Join: A | A and B | A, B, and C
+
+    Args:
+        soloists_raw: The raw Soloists tag value.
+
+    Returns:
+        The formatted names, or None if there are none.
     """
     if not soloists_raw:
         return None
@@ -253,19 +333,34 @@ def format_soloists(soloists_raw):
     return f"{', '.join(people[:-1])}, and {people[-1]}"
 
 
-def format_conductor(conductor_raw):
-    """Format Conductor as First Last when stored as Last, First."""
+def format_conductor(conductor_raw: Optional[str]) -> Optional[str]:
+    """
+    Format Conductor as First Last when stored as Last, First.
+
+    Args:
+        conductor_raw: The raw Conductor tag value.
+
+    Returns:
+        The formatted name, or None if there is none.
+    """
     if not conductor_raw:
         return None
     return flip_to_first_last(conductor_raw)
 
 
-def build_performance_info(orchestra, conductor, soloist):
+def build_performance_info(
+    orchestra: Optional[str], conductor: Optional[str], soloist: Optional[str]
+) -> tuple[Optional[str], Optional[str]]:
     """
     Build parenthetical performance info, or (None, flag_reason).
 
+    Args:
+        orchestra: Formatted orchestra.
+        conductor: Formatted conductor.
+        soloist: Formatted soloists.
+
     Returns:
-        tuple: (performance_info_without_parens or None, flag_reason or None)
+        (performance_info_without_parens or None, flag_reason or None)
     """
     has_o = bool(orchestra)
     has_c = bool(conductor)
@@ -327,11 +422,21 @@ CLASSICAL_RETAG_KINDS = (
 ### Album analysis (dry-run and the final post-fix row)
 ################################################################################
 
-def _disc_labels_for(album_path, disc_result, plan):
+def _disc_labels_for(
+    album_path: str, disc_result: DiscTrackResult, plan: DiscTrackPlan
+) -> dict[str, str]:
     """
     {current_disc_subfolder: label} for cue_log.plan_cue_log: the
     post-rename "Disc N" name normally, or the current name when the
     album is disc/track-blocked (a pending rename might not be safe/known).
+
+    Args:
+        album_path: The album folder.
+        disc_result: The album's disc/track analysis.
+        plan: disc_result's plan.
+
+    Returns:
+        {current disc subfolder name: label}.
     """
     if not plan.blocked:
         return disc_result.disc_labels
@@ -339,7 +444,11 @@ def _disc_labels_for(album_path, disc_result, plan):
     return {name: rename_map.get(name, name) for name in disc_result.disc_labels}
 
 
-def analyze_one_album(album_path, track_tags=None, disc_records=None):
+def analyze_one_album(
+    album_path: str,
+    track_tags: Optional[list[dict[str, Optional[str]]]] = None,
+    disc_records: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, str]:
     """
     Analyze an album folder and return its one report row.
 
@@ -356,13 +465,13 @@ def analyze_one_album(album_path, track_tags=None, disc_records=None):
     folder name.
 
     Args:
-        album_path (str): Path to the album directory.
-        track_tags (list|None): Optional preloaded tag dicts (for tests).
-        disc_records (list|None): Optional preloaded disc/track records
+        album_path: Path to the album directory.
+        track_tags: Optional preloaded tag dicts (for tests).
+        disc_records: Optional preloaded disc/track records
             (for tests); required alongside track_tags to skip the walk.
 
     Returns:
-        dict: Report row for this album (planned, flagged, or skipped).
+        Report row for this album (planned, flagged, or skipped).
     """
     if track_tags is None or disc_records is None:
         track_tags, disc_records = collect_track_tags_and_disc_records(album_path)
@@ -411,7 +520,9 @@ def analyze_one_album(album_path, track_tags=None, disc_records=None):
     if perf_flag:
         flag_reasons.append(perf_flag)
 
-    disc_result = analyze_disc_track(build_disc_track_input(album_path, disc_records))
+    disc_result = analyze_disc_track(build_disc_track_input(
+        album_path, disc_records, album_subfolder_keepmap(album_path, CLASSICAL_FORMAT),
+    ))
     if disc_result.flag_reasons:
         flag_reasons.extend(disc_result.flag_reasons)
 
@@ -467,13 +578,18 @@ def analyze_one_album(album_path, track_tags=None, disc_records=None):
 ### Live per-album processing
 ################################################################################
 
-def _open_and_read_album(album_path):
+def _open_and_read_album(album_path: str) -> tuple[
+    list[dict[str, Optional[str]]], list[dict[str, Any]], list[tuple[str, FLAC]], list[str]
+]:
     """One walk of album_path: open every FLAC, read its naming tags and
     disc/track fields, and keep the open handle for staging.
 
+    Args:
+        album_path: The album folder.
+
     Returns:
-        tuple: (track_tags, disc_records, opened, errors). opened is a
-            list of (path, audio) for files that opened successfully.
+        (track_tags, disc_records, opened, errors). opened is a list of
+        (path, audio) for files that opened successfully.
     """
     opened = []
     track_tags = []
@@ -499,12 +615,15 @@ def _open_and_read_album(album_path):
                 'discnumber': get_tag(audio, 'DiscNumber') or '',
                 'tracknumber': get_tag(audio, 'TrackNumber', 'tracknumber') or '',
                 'file_basename': name,
+                'title': get_tag(audio, 'Title') or '',
             })
             opened.append((path, audio))
     return track_tags, disc_records, opened, errors
 
 
-def apply_one_album(album_path):
+def apply_one_album(
+    album_path: str,
+) -> tuple[list[str], list[dict[str, str]], list[dict[str, Optional[str]]]]:
     """
     Standardize one album with a single open per FLAC file, then compute
     and apply its final report row:
@@ -522,10 +641,10 @@ def apply_one_album(album_path):
          the album folder if a rename is still due (never when flagged).
 
     Args:
-        album_path (str): Path to the album directory.
+        album_path: Path to the album directory.
 
     Returns:
-        tuple: (errors, review_rows, track_tags)
+        (errors, review_rows, track_tags)
             errors (list): Error messages (empty on full success).
             review_rows (list): [row] if this album is still 'flagged'
                 after everything above, else [].
@@ -533,7 +652,9 @@ def apply_one_album(album_path):
                 caller's unique-value reduction.
     """
     track_tags, disc_records, opened, errors = _open_and_read_album(album_path)
-    disc_result = analyze_disc_track(build_disc_track_input(album_path, disc_records))
+    disc_result = analyze_disc_track(build_disc_track_input(
+        album_path, disc_records, album_subfolder_keepmap(album_path, CLASSICAL_FORMAT),
+    ))
     plan = disc_result.plan
     if plan.blocked and disc_result.flag_reasons:
         logger.warning(
@@ -565,7 +686,20 @@ def apply_one_album(album_path):
                 errors.append(f"{path}: failed to save ({e})")
                 continue
 
-        if track_target is not None:
+        # The new name is built in one rename. Padding the number first could push
+        # a name at the 255-byte limit over it, and cutting first would count the
+        # old number, so a title too long for a file name is cut with the padded
+        # number (the tag itself is not changed).
+        file_name = os.path.basename(path)
+        padded_name = (
+            renumbered_track_file_name(file_name, track_target) if track_target is not None else None
+        )
+        title = get_tag(audio, 'Title')
+        cut_name = shortened_track_file_name(padded_name or file_name, title) if title else None
+        if cut_name:
+            logger.info(f"Cut a track file name to {MAX_TRACK_NAME_BYTES} bytes: {path} -> {cut_name}")
+            errors.extend(rename_within(os.path.dirname(path), file_name, cut_name, is_file=True))
+        elif track_target is not None:
             rename_error = rename_track_file(path, track_target)
             if rename_error:
                 errors.append(rename_error)
@@ -577,14 +711,16 @@ def apply_one_album(album_path):
     )
     errors.extend(apply_cue_log(cue_result.renames))
 
-    if plan.disc_folder_renames:
+    # Delete first: a disc folder with no audio must not occupy a name that
+    # the renumbering renames need.
+    if not plan.blocked:
+        errors.extend(apply_subfolder_deletions(album_path, plan))
+    if plan.folder_renames_to_apply():
         for old_name, dropped in plan.removed_disc_text:
             logger.warning(
                 f"{album_path}: renamed disc folder '{old_name}', dropped text '{dropped}'"
             )
         errors.extend(apply_disc_folder_renames(album_path, plan))
-    if not plan.blocked:
-        errors.extend(apply_subfolder_deletions(album_path, plan))
 
     # Re-collect once more so the final row reflects every rename/tag edit
     # made above (track files, CUE/LOG, disc folders).
@@ -606,26 +742,42 @@ def apply_one_album(album_path):
 ### Dry-run / live orchestration
 ################################################################################
 
-def _plan_one_album(album_path):
+def _plan_one_album(
+    album_path: str,
+) -> tuple[dict[str, str], list[dict[str, Optional[str]]], int]:
     """Analyze one album for the dry-run plan. Never raises.
 
+    Args:
+        album_path: The album folder.
+
     Returns:
-        tuple: (row, track_tags) -- the caller reduces track_tags into the
-            unique-value sets.
+        (row, track_tags, cut_names) -- the caller reduces track_tags into
+        the unique-value sets. cut_names is the number of track files whose
+        name a live run will cut because the title is too long.
     """
     track_tags, disc_records = collect_track_tags_and_disc_records(album_path)
     row = analyze_one_album(album_path, track_tags=track_tags, disc_records=disc_records)
-    return row, track_tags
+    cut_names = sum(
+        1 for record in disc_records
+        if record.get('title') and shortened_track_file_name(record['file_basename'], record['title'])
+    )
+    return row, track_tags, cut_names
 
 
-def build_plan_from_dir(albums, jobs=1):
+def build_plan_from_dir(
+    albums: Sequence[str], jobs: int = 1
+) -> tuple[list[dict[str, str]], dict[str, set[str]]]:
     """
     Build the full dry-run plan for a list of album folders.
 
+    Args:
+        albums: Album folder paths.
+        jobs: Worker threads.
+
     Returns:
-        tuple: (rows, unique_tag_sets) where unique_tag_sets has one set
-            per CLASSICAL_RETAG_KINDS entry (album/orchestra/conductor/
-            soloist/composer/arranger/genre).
+        (rows, unique_tag_sets) where unique_tag_sets has one set per
+        CLASSICAL_RETAG_KINDS entry (album/orchestra/conductor/soloist/
+        composer/arranger/genre).
     """
     results = map_albums(
         albums, _plan_one_album, jobs=jobs, desc="Analyzing albums",
@@ -635,8 +787,10 @@ def build_plan_from_dir(albums, jobs=1):
     rows = []
     uniques = retag.empty_unique_sets(CLASSICAL_RETAG_KINDS)
     counts = {'planned': 0, 'skipped': 0, 'flagged': 0}
-    for row, track_tags in results:
+    cut_names = 0
+    for row, track_tags, album_cut_names in results:
         rows.append(row)
+        cut_names += album_cut_names
         for tags in track_tags:
             retag.add_track_to_uniques(tags, uniques, CLASSICAL_RETAG_KINDS)
         counts[row['status']] = counts.get(row['status'], 0) + 1
@@ -644,18 +798,26 @@ def build_plan_from_dir(albums, jobs=1):
         f"Analyzed {len(albums)} album(s): {counts['planned']} would need renaming, "
         f"{counts['skipped']} already correct, {counts['flagged']} flagged."
     )
+    if cut_names:
+        logger.info(
+            f"{cut_names} track file name(s) have a title too long for a file name -- not "
+            f"written to the report (a live run cuts them)."
+        )
     return rows, uniques
 
 
-def _standardize_albums(albums, jobs=1):
+def _standardize_albums(albums: Sequence[str], jobs: int = 1) -> LiveResult:
     """
     Run apply_one_album over a list of album paths, on a thread pool when
     jobs > 1.
 
+    Args:
+        albums: Album folder paths.
+        jobs: Worker threads.
+
     Returns:
-        LiveResult: errors, the review rows every album still needs a
-            human for (sorted for a stable file), and the unique tag-value
-            sets.
+        The errors, the review rows every album still needs a human for
+        (sorted for a stable file), and the unique tag-value sets.
     """
     results = map_albums(
         albums, apply_one_album, jobs=jobs, desc="Standardizing albums",
@@ -673,33 +835,50 @@ def _standardize_albums(albums, jobs=1):
     return LiveResult(errors, review_rows, uniques)
 
 
-def apply_plan_live(albums, jobs=1):
-    """Live-standardize every album in albums. Returns: LiveResult."""
+def apply_plan_live(albums: Sequence[str], jobs: int = 1) -> LiveResult:
+    """
+    Live-standardize every album in albums.
+
+    Args:
+        albums: Album folder paths.
+        jobs: Worker threads.
+
+    Returns:
+        The pass's errors, review rows, and unique tag-value sets.
+    """
     return _standardize_albums(albums, jobs=jobs)
 
 ################################################################################
 ### Run
 ################################################################################
 
-def run_dry_run(args):
-    """Write the dry-run report plus the bulk-retag companion CSVs. Changes nothing."""
-    output_file = args.output_file
-    if not output_file:
-        raise ValueError("--output-file is required when using --dry-run.")
+def run_dry_run(args: argparse.Namespace) -> None:
+    """
+    Write the dry-run report (standardize.csv) plus the bulk-retag companion
+    CSVs to --output-dir (default: --dir). Changes nothing.
+
+    Args:
+        args: Parsed `standardize` arguments.
+    """
+    output_file = report_path(args, _CLASSICAL_SCHEMA)
     jobs = getattr(args, 'jobs', 1) or 1
-    albums = resolve_album_list(args)
+    albums = resolve_album_list(args, CLASSICAL_FORMAT.audio_extension)
     rows, uniques = build_plan_from_dir(albums, jobs=jobs)
     write_report_csv(rows, CLASSICAL_FIELDNAMES, output_file)
     retag.write_unique_tag_lists(uniques, output_file, CLASSICAL_RETAG_KINDS)
 
 
-def run_live(args):
-    """Standardize every resolved album, then report what's left flagged."""
-    output_file = args.output_file
-    if not output_file:
-        raise ValueError("--output-file is required for a live run.")
+def run_live(args: argparse.Namespace) -> None:
+    """
+    Standardize every resolved album, then report what's left flagged, in
+    standardize.csv in --output-dir (default: --dir).
+
+    Args:
+        args: Parsed `standardize` arguments.
+    """
+    output_file = report_path(args, _CLASSICAL_SCHEMA)
     jobs = getattr(args, 'jobs', 1) or 1
-    albums = resolve_album_list(args)
+    albums = resolve_album_list(args, CLASSICAL_FORMAT.audio_extension)
     result = apply_plan_live(albums, jobs=jobs)
     write_report_csv(result.review_rows, CLASSICAL_FIELDNAMES, output_file)
     retag.write_unique_tag_lists(result.uniques, output_file, CLASSICAL_RETAG_KINDS)
@@ -713,12 +892,16 @@ def run_live(args):
         raise RuntimeError(f"{len(result.errors)} error(s) occurred.")
 
 
-def run_apply(args):
+def run_apply(args: argparse.Namespace) -> None:
     """
     Apply a --file-list: either the main report (move/rename each
     'planned' album to its new_path) or a bulk-retag companion CSV
     (remap a tag's value across every FLAC under --dir, then re-run the
-    live pipeline on every touched album).
+    live pipeline on every touched album, and write what still needs
+    review to standardize.csv in --output-dir, default --dir).
+
+    Args:
+        args: Parsed `standardize` arguments.
     """
     file_list = args.file_list
     jobs = getattr(args, 'jobs', 1) or 1
@@ -738,14 +921,14 @@ def run_apply(args):
     else:
         if not args.dir:
             raise ValueError("Retag --file-list requires --dir.")
-        output_file = args.output_file
-        if not output_file:
-            raise ValueError("--output-file is required when applying a retag map.")
+        output_file = report_path(args, _CLASSICAL_SCHEMA)
         mappings = retag.load_retag_mappings(file_list, CLASSICAL_RETAG_KINDS)
         if not mappings:
             logger.info("No retag mappings to apply (empty or unchanged new_* values).")
             return
-        errors, touched_albums = retag.apply_retag_mappings(args.dir, mappings, CLASSICAL_RETAG_KINDS)
+        errors, touched_albums = retag.apply_retag_mappings(
+            args.dir, mappings, CLASSICAL_RETAG_KINDS, CLASSICAL_FORMAT.audio_extension,
+        )
         result = apply_plan_live(sorted(touched_albums), jobs=jobs)
         errors = list(errors) + list(result.errors)
         write_report_csv(result.review_rows, CLASSICAL_FIELDNAMES, output_file)

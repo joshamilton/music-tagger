@@ -16,8 +16,10 @@ import pandas as pd
 import catalog
 import cleanup
 import convert
+import mirror
 import read
 import remove_flac
+import schema
 import standardize
 import structure
 import utils
@@ -27,27 +29,36 @@ import write
 ### Define functions
 ################################################################################
 
-def validate_inputs(args):
+def validate_inputs(args: argparse.Namespace) -> None:
     """
     Validate inputs for tagger commands.
     For read: ensures that a valid directory path is given
     For read: ensures that the output Excel file path is valid
     For write: ensures that the input Excel file path is valid
     For write: ensures that the output Excel file path is valid
-    For cleanup: ensures that a valid directory path is given, and that
-        --file-list, if given, points at an existing file
+    For cleanup: ensures that a valid directory path is given, that
+        --file-list, if given, points at an existing file, and that
+        --output-dir, if given, is an existing folder
     For remove-flac: ensures that a valid directory path is given
-    For convert: ensures that either a valid directory or file list is given
+    For convert: ensures that either a valid directory or file list is
+        given, and that --output-dir, if given, is an existing folder
     For structure: ensures that a valid directory path is given
-    For standardize: nothing checked here -- standardize.py's own run()
-        validates --mode-specific requirements (--dir/--file-list/
-        --output-file/--scope-file), the same for both library types
-    For catalog: ensures that a valid directory path is given, and that the
-        database output path is valid (the XLSX export path is derived from it)
+    For standardize: nothing checked here beyond --library-format --
+        standardize.py's own run() validates --mode-specific requirements
+        (--dir/--file-list/--output-dir/--scope-file), the same for both
+        library types
+    For catalog: ensures that a valid directory path is given, that the
+        database output path is valid (the XLSX export path is derived from
+        it), and that --output-dir, if given, is an existing folder
+    For mirror: only --library-type popular; --dir and --lossless-root are
+        existing folders; both catalog databases exist; --file-list-out and
+        --album-list-out are used only with --mode live; --output-dir, if
+        given, is an existing folder
     For read, write: only --library-type classical is supported
+    For any command that takes --library-format: see validate_library_format
 
     Args:
-        args (argparse.Namespace): Parsed command-line arguments.
+        args: Parsed command-line arguments.
 
     Raises:
         ValueError: If any of the input arguments are invalid.
@@ -57,6 +68,8 @@ def validate_inputs(args):
         raise ValueError(
             f"The '{args.command}' command supports only --library-type classical."
         )
+    if hasattr(args, 'library_format'):
+        validate_library_format(args)
 
     if args.command == 'read':
         if not args.dir or not os.path.isdir(args.dir):
@@ -80,6 +93,9 @@ def validate_inputs(args):
         file_list = getattr(args, 'file_list', None)
         if file_list and not os.path.isfile(file_list):
             raise ValueError("Invalid or missing --file-list path.")
+        output_dir = getattr(args, 'output_dir', None)
+        if output_dir and not os.path.isdir(output_dir):
+            raise ValueError("Invalid --output-dir: not an existing folder.")
     elif args.command == 'remove-flac':
         if not args.dir or not os.path.isdir(args.dir):
             raise ValueError("Invalid or missing directory path containing music files.")
@@ -90,11 +106,16 @@ def validate_inputs(args):
             raise ValueError("Invalid or missing directory path containing music files.")
         if args.file_list and not os.path.isfile(args.file_list):
             raise ValueError("Invalid or missing file list path.")
+        output_dir = getattr(args, 'output_dir', None)
+        if output_dir and not os.path.isdir(output_dir):
+            raise ValueError("Invalid --output-dir: not an existing folder.")
     elif args.command == 'structure':
         if not args.dir or not os.path.isdir(args.dir):
             raise ValueError("Invalid or missing directory path containing music files.")
     elif args.command == 'standardize':
         pass  # standardize.py's own run() validates --mode-specific requirements.
+    elif args.command == 'mirror':
+        validate_mirror_args(args)
     elif args.command == 'catalog':
         if not args.dir or not os.path.isdir(args.dir):
             raise ValueError("Invalid or missing directory path containing music files.")
@@ -103,30 +124,98 @@ def validate_inputs(args):
         db_dir = os.path.dirname(args.db) or '.'
         if not os.path.isdir(db_dir):
             raise ValueError("Invalid or missing path for the catalog database.")
+        output_dir = getattr(args, 'output_dir', None)
+        if output_dir and not os.path.isdir(output_dir):
+            raise ValueError("Invalid --output-dir: not an existing folder.")
     else:
         raise ValueError("Invalid command.")
     
-def build_log_parent_parser():
+def validate_mirror_args(args: argparse.Namespace) -> None:
+    """
+    Check the mirror command's arguments (see validate_inputs).
+
+    Args:
+        args: Parsed `mirror` arguments.
+
+    Raises:
+        ValueError: If any argument is invalid.
+    """
+    if args.library_type != 'popular':
+        raise ValueError("The 'mirror' command supports only --library-type popular.")
+    if not os.path.isdir(args.dir):
+        raise ValueError(f"--dir is not a folder: {args.dir}")
+    if not os.path.isdir(args.lossless_root):
+        raise ValueError(f"--lossless-root is not a folder: {args.lossless_root}")
+    for catalog_path in (mirror.lossless_catalog_path(args), mirror.lossy_catalog_path(args)):
+        if not os.path.isfile(catalog_path):
+            raise ValueError(f"Catalog database not found: {catalog_path}")
+    output_dir = getattr(args, 'output_dir', None)
+    if output_dir and not os.path.isdir(output_dir):
+        raise ValueError("Invalid --output-dir: not an existing folder.")
+    if args.mode != 'live' and (args.file_list_out or args.album_list_out):
+        raise ValueError("--file-list-out and --album-list-out are used only with --mode live.")
+    for list_path in (args.file_list_out, args.album_list_out):
+        if list_path and not os.path.isdir(os.path.dirname(os.path.abspath(list_path))):
+            raise ValueError(f"The folder of {list_path} does not exist.")
+
+def validate_library_format(args: argparse.Namespace) -> None:
+    """
+    Check --library-format against --library-type, and fill in the default.
+    Each library type lists its copies in config/library-schema.yml. A type
+    with one copy (classical: lossless) uses it by default, so classical
+    commands work as before. A type with more than one (popular: lossless
+    and lossy) needs the flag, because a wrong guess would delete the
+    library's audio files.
+
+    Args:
+        args: Parsed command-line arguments with library_type and
+            library_format. library_format is filled in when it is None
+            and the library type has only one copy.
+
+    Raises:
+        ValueError: If the flag is missing and the library type has more
+            than one copy, or the flag names a copy the type does not have.
+    """
+    library_type = getattr(args, 'library_type', 'classical')
+    args.library_format = schema.resolve_library_format(library_type, args.library_format).name
+
+def add_library_format_argument(subparser: argparse.ArgumentParser) -> None:
+    """
+    Add the --library-format flag to one subcommand's parser. Only commands
+    that handle both FLAC and MP3 files take it; validate_library_format
+    checks it after parsing.
+
+    Args:
+        subparser: The subcommand's parser.
+    """
+    subparser.add_argument(
+        '--library-format', choices=schema.library_format_names(), default=None,
+        help='Which copy of the library is being processed: lossless (FLAC files) or '
+             'lossy (MP3 files). It decides which files are kept. Required with '
+             '--library-type popular. With --library-type classical only lossless '
+             'is accepted, and it is the default.',
+    )
+
+def build_log_parent_parser() -> argparse.ArgumentParser:
     """
     Build a parent parser providing the --log-level and --log-file flags
     shared by every subcommand.
 
     Returns:
-        argparse.ArgumentParser: Parent parser to pass via parents=[...] to
-            each subcommand's parser.
+        Parent parser to pass via parents=[...] to each subcommand's parser.
     """
     parent = argparse.ArgumentParser(add_help=False)
     parent.add_argument('--library-type', choices=['classical', 'popular'], required=True,
                         help='Which library is being processed (no default). '
-                             'read and write support only classical; standardize, '
-                             'cleanup, and catalog support both.')
+                             'read and write support only classical; mirror supports '
+                             'only popular; standardize, cleanup, and catalog support both.')
     parent.add_argument('--log-level', choices=['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'],
                         default='INFO', help='Logging verbosity shown on screen (default: INFO)')
     parent.add_argument('--log-file', default=None,
                         help='Path to the log file (default: logs/<command>_<timestamp>.log in the repo root)')
     return parent
 
-def main():
+def main() -> None:
     """Command-line utility for music file tagging and collection maintenance.
 
     Built for a classical library; cleanup, catalog, and standardize also
@@ -158,6 +247,15 @@ def main():
                                 help='Directory containing music files')
     cleanup_parser.add_argument('--dry-run', action='store_true',
                                 help='Generate a report without making changes')
+    add_library_format_argument(cleanup_parser)
+    cleanup_parser.add_argument(
+        '--output-dir',
+        help=(
+            'Folder for the cleanup_*.txt and cleanup_*.csv reports (default: the '
+            'library root -- for popular, the folder holding the Super-Genre folders, '
+            'found from --dir; for classical, --dir itself).'
+        ),
+    )
     cleanup_parser.add_argument(
         '--file-list',
         help=(
@@ -173,7 +271,7 @@ def main():
     cleanup_parser.add_argument(
         '--jobs', '-j', type=int, default=6,
         help=(
-            'Worker threads for scanning and fixing FLAC files (default 6). The work is '
+            'Worker threads for scanning and fixing FLAC or MP3 files (default 6). The work is '
             'network round trips with an idle CPU, so more workers is faster up to the '
             'share\'s connection limit; use 1 to run serially.'
         ),
@@ -192,6 +290,15 @@ def main():
                                 help='Generate a report of files to convert without converting')
     convert_parser.add_argument('--overwrite', action='store_true',
                                 help='Overwrite the original files after conversion')
+    convert_parser.add_argument(
+        '--output-dir',
+        help=(
+            'Folder for the convert.csv, convert_failures.csv, convert_errors.csv, and '
+            'convert_warnings.csv reports (default: the library root -- for popular, the '
+            'folder holding the Super-Genre folders, found from --dir; for classical, '
+            '--dir itself; with only --file-list, the folder the file list is in).'
+        ),
+    )
 
     structure_parser = subparsers.add_parser('structure', help='Organize album directories and Scans.pdf', parents=[log_parent])
     structure_parser.add_argument('--dir', '-d', required=True,
@@ -213,11 +320,12 @@ def main():
         '--mode', required=True, choices=['dry-run', 'live', 'apply'],
         help=(
             'dry-run: write a report of what would change, without touching anything '
-            '(needs --dir and --output-file). live: apply every automatic fix, then '
-            'write a report of what still needs a human (needs --dir and --output-file). '
-            'apply: apply the planned rows from a --file-list -- either a previous '
-            'report, or one of its bulk-retag companion CSVs (needs --file-list; a '
-            'bulk-retag CSV also needs --dir, and, for popular, --output-file).'
+            '(needs --dir). live: apply every automatic fix, then write a report of '
+            'what still needs a human (needs --dir). apply: apply the planned rows '
+            'from a --file-list -- either a previous report, or one of its bulk-retag '
+            'companion CSVs (needs --file-list, and --dir for a bulk-retag CSV or for '
+            'popular; a bulk-retag apply also writes a report of what still needs a '
+            'human).'
         ),
     )
     standardize_parser.add_argument('--dir', '-d',
@@ -230,12 +338,15 @@ def main():
             'columns) -- auto-detected. A bulk-retag CSV also requires --dir.'
         ),
     )
+    add_library_format_argument(standardize_parser)
     standardize_parser.add_argument(
-        '--output-file',
+        '--output-dir',
         help=(
-            'CSV report path. Required for --mode dry-run and --mode live, and for '
-            '--mode apply when applying a bulk-retag CSV (popular only). With dry-run: '
-            'the full plan. With live, or a retag apply: the leftover items that still '
+            'Folder for the reports: standardize.csv and its bulk-retag companion CSVs '
+            '(standardize_genres.csv, ...). Default: the library root -- for popular, '
+            'the folder holding the Super-Genre folders, found from --dir; for '
+            'classical, --dir itself. With dry-run, standardize.csv is the full plan; '
+            'with live, or a bulk-retag apply, it is the leftover items that still '
             'need manual review, same format -- edit it and feed it back through '
             '--file-list.'
         ),
@@ -271,6 +382,62 @@ def main():
         ),
     )
 
+    mirror_parser = subparsers.add_parser(
+        'mirror',
+        help='Replace every Lossy (MP3) album that is not an exact mirror of its Lossless (FLAC) album (popular only)',
+        parents=[log_parent],
+    )
+    mirror_parser.add_argument(
+        '--mode', required=True, choices=['dry-run', 'live'],
+        help=(
+            'dry-run: compare the two catalogs and write the reports; nothing changes. live: '
+            'delete each Lossy album that is not a mirror and convert it again from its FLAC '
+            'files, then write the reports of what is left.'
+        ),
+    )
+    mirror_parser.add_argument(
+        '--dir', '-d', required=True,
+        help=(
+            'The Lossy folder to work on: the whole Lossy library, or one Super-Genre '
+            'folder. The Lossy library root is found from it.'
+        ),
+    )
+    mirror_parser.add_argument('--lossless-root', required=True, help='The Lossless library folder.')
+    mirror_parser.add_argument(
+        '--lossless-catalog',
+        help=f'The Lossless catalog database (default: {mirror.CATALOG_NAME} in --lossless-root).',
+    )
+    mirror_parser.add_argument(
+        '--lossy-catalog',
+        help=f'The Lossy catalog database (default: {mirror.CATALOG_NAME} in the Lossy library root).',
+    )
+    mirror_parser.add_argument(
+        '--output-dir',
+        help=(
+            'Folder for the mirror.csv, mirror_lossy_only_lossless_artist.csv, and '
+            'mirror_lossy_only_unique_artist.csv reports, and mirror_done.csv with --mode live '
+            '(default: the Lossy library root).'
+        ),
+    )
+    mirror_parser.add_argument(
+        '--file-list-out',
+        help=(
+            'With --mode live: write the path of every MP3 file the run converted (or found '
+            'finished), one per line, to this file. Pass it to cleanup --file-list.'
+        ),
+    )
+    mirror_parser.add_argument(
+        '--album-list-out',
+        help=(
+            'With --mode live: write the folder of every album the run converted, one per line, '
+            'to this file. Pass it to standardize --album-list.'
+        ),
+    )
+    mirror_parser.add_argument(
+        '--jobs', '-j', type=int, default=3,
+        help='Tracks converted at the same time (default 3).',
+    )
+
     catalog_parser = subparsers.add_parser(
         'catalog',
         help='Build/update a database and CSV catalog of tagged tracks',
@@ -284,6 +451,32 @@ def main():
                                      'it (catalog.xlsx)')
     catalog_parser.add_argument('--prune', action='store_true',
                                 help='Remove catalog rows for tracks no longer found in --dir')
+    add_library_format_argument(catalog_parser)
+    catalog_parser.add_argument(
+        '--output-dir',
+        help=(
+            'Folder for the catalog_missing_checksums.csv and catalog_missing_values.csv '
+            'reports (default: the library root -- for popular, the folder holding the '
+            'Super-Genre folders, found from --dir; for classical, --dir itself). The '
+            'database and XLSX go where --db says.'
+        ),
+    )
+    catalog_parser.add_argument(
+        '--jobs', '-j', type=int, default=6,
+        help=(
+            'Worker threads for reading FLAC or MP3 files (default 6). The work is '
+            'network round trips with an idle CPU, so more workers is faster up to the '
+            'share\'s connection limit; use 1 to run serially.'
+        ),
+    )
+    catalog_parser.add_argument(
+        '--rehash', action='store_true',
+        help=(
+            'MP3 only: compute every file\'s audio checksum again, instead of reusing the '
+            'one stored in the database for a file whose size and modification time are '
+            'unchanged.'
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -333,6 +526,9 @@ def main():
 
         elif args.command == 'catalog':
             catalog.run(args)
+
+        elif args.command == 'mirror':
+            mirror.run(args)
 
     except Exception as e:
         logger.error(f"Error: {str(e)}")
