@@ -2,27 +2,27 @@ name: music-tagger
 channels:
   - conda-forge
 dependencies:
-  - ffmpeg
-  - fpdf2
-  - imagemagick
-  - libflac
+  - ffmpeg=8.1.2
+  - fpdf2=2.8.8
+  - imagemagick=7.1.2_31
+  - libflac=1.5.0
   - mutagen=1.47.0
-  - openpyxl
-  - pandas
-  - pillow
-  - poppler
-  - pypdf
+  - openpyxl=3.1.5
+  - pandas=2.3.3
+  - pillow=12.3.0
+  - poppler=26.11
+  - pypdf=6.16.1
   - pytest=7.4.4
   - pytest-cov=6.0.0
   - pytest-mock=3.14.0
   - python=3.12.0
-  - pyyaml
-  - rapidfuzz
+  - pyyaml=6.0.3
+  - rapidfuzz=3.14.6
   - sox=14.4.2
-  - sqlite
-  - titlecase
-  - tqdm
-  - xlsxwriter
-  - pip
+  - sqlite=3.54.1
+  - titlecase=2.4.1
+  - tqdm=4.70.0
+  - xlsxwriter=3.2.9
+  - pip=26.2.1
   - pip:
-      - ffcuesplitter
+      - ffcuesplitter==1.0.32
