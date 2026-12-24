@@ -363,8 +363,9 @@ def test_main_standardize_rejects_missing_output_dir(tmp_path, monkeypatch):
     assert excinfo.value.code == 1
     assert "Invalid --output-dir" in (tmp_path / "s.log").read_text()
 
-def test_validate_inputs_convert_rejects_missing_output_dir(tmp_path):
-    args = Namespace(command='convert', library_type='popular', dir=str(tmp_path), file_list=None,
+@pytest.mark.parametrize('command', ['convert-flac-to-flac', 'convert-flac-to-mp3'])
+def test_validate_inputs_convert_rejects_missing_output_dir(tmp_path, command):
+    args = Namespace(command=command, library_type='popular', dir=str(tmp_path), file_list=None,
                      output_dir=str(tmp_path / "no_such_folder"))
     with pytest.raises(ValueError, match="Invalid --output-dir"):
         validate_inputs(args)

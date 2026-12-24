@@ -28,7 +28,8 @@ The core of the repo, developed to help me standardize my classical music tags. 
 ### Both modes:
 These commands accept the `--library-type` flag but behave the same either way. 
 - `structure`: Organizes album directories and their contents
-- `convert`: Converts high-resolution FLAC files to 16-bit 44 kHz
+- `convert-flac-to-flac`: Converts high-resolution FLAC files to 16-bit 44 kHz
+- `convert-flac-to-mp3`: Converts FLAC files to MP3 files
 - `remove_flac`: Removes FLAC, log, cue, files after converting an album to MP3
 
 ### Mode-dependent behavior:
@@ -284,12 +285,12 @@ Arguments:
 - `--library-type`: `classical` or `popular` (required; no effect on this command)
 - `--dir`: Directory to scan for files (required)
 
-### Convert
+### Convert FLAC to FLAC
 Convert FLAC files that are not already 16-bit 44 kHz to 16-bit 44 kHz. Supports an overwrite option and dry-run reports. Works on FLAC files only (the Lossless library).
 
 ```bash
 python src/tagger.py \
-    convert \
+    convert-flac-to-flac \
     --library-type {classical, popular} \
     --dir path/to/music/files \
     [--output-dir path/to/reports] \
@@ -300,20 +301,20 @@ Or convert from a previously generated file list:
 
 ```bash
 python src/tagger.py \
-    convert \
+    convert-flac-to-flac \
     --library-type {classical, popular} \
-    --file-list path/to/library/convert.csv \
+    --file-list path/to/library/convert_flac_to_flac.csv \
     [--output-dir path/to/reports] \
     [--overwrite]
 ```
 
 Reports, written to `--output-dir`. Each is written on every run that produces it, even when it has no rows, so it replaces the report of an earlier run in the same folder:
-- `convert.csv` -- dry run: each FLAC to convert, with its bit depth and sample rate. Feed it back with `--file-list`
-- `convert_failures.csv` -- every `--dir` scan: FLAC files whose bit depth and sample rate could not be read (corrupt or unreadable)
-- `convert_errors.csv` -- every run that converts: files sox failed to convert, with the error
-- `convert_warnings.csv` -- every run that converts: files sox converted but warned about (for example, "dither clipped N samples")
+- `convert_flac_to_flac.csv` -- dry run: each FLAC to convert, with its bit depth and sample rate. Feed it back with `--file-list`
+- `convert_flac_to_flac_failures.csv` -- every `--dir` scan: FLAC files whose bit depth and sample rate could not be read (corrupt or unreadable)
+- `convert_flac_to_flac_errors.csv` -- every run that converts: files sox failed to convert, with the error
+- `convert_flac_to_flac_warnings.csv` -- every run that converts: files sox converted but warned about (for example, "dither clipped N samples")
 
-A `--file-list` run does no scan, so it leaves `convert_failures.csv` from the dry run in place; a dry run converts nothing, so it leaves `convert_errors.csv` and `convert_warnings.csv` in place.
+A `--file-list` run does no scan, so it leaves `convert_flac_to_flac_failures.csv` from the dry run in place; a dry run converts nothing, so it leaves `convert_flac_to_flac_errors.csv` and `convert_flac_to_flac_warnings.csv` in place.
 
 Arguments:
 - `--library-type`: `classical` or `popular` (required). Used only to find the library root for the reports
@@ -322,6 +323,44 @@ Arguments:
 - `--output-dir`: Folder for the reports (default: the library root -- for popular, the folder holding the Super-Genre folders, found from `--dir`; for classical, `--dir` itself; with only `--file-list`, the folder the file list is in)
 - `--dry-run`: Generate a report of files to convert without converting
 - `--overwrite`: Overwrite the original files after conversion
+
+### Convert FLAC to MP3
+Convert every FLAC file to an MP3 file next to it, with the same name and `.mp3`. ffmpeg with libmp3lame, LAME VBR quality 0 (V0), ID3v2.4, no ID3v1 tag, no cover art, and the tags carried over from the FLAC file.
+
+```bash
+python src/tagger.py \
+    convert-flac-to-mp3 \
+    --library-type {classical, popular} \
+    --dir path/to/music/files \
+    [--output-dir path/to/reports] \
+    [--jobs N] \
+    [--dry-run] [--overwrite]
+```
+
+Or convert from a previously generated file list:
+
+```bash
+python src/tagger.py \
+    convert-flac-to-mp3 \
+    --library-type {classical, popular} \
+    --file-list path/to/library/convert_flac_to_mp3.csv \
+    [--output-dir path/to/reports] \
+    [--jobs N] \
+    [--dry-run] [--overwrite]
+```
+
+Reports, written to `--output-dir`. Each is written on every run that produces it, even when it has no rows, so it replaces the report of an earlier run in the same folder:
+- `convert_flac_to_mp3.csv` -- dry run: `file_path`, `mp3_path`, and `action` (`convert` or `exists`)
+- `convert_flac_to_mp3_errors.csv` -- every run that converts: `file_path` and `error`
+
+Arguments:
+- `--library-type`: `classical` or `popular` (required). Used only to find the library root for the reports
+- `--dir`: Directory to scan for FLAC files (must specify `--dir` or `--file-list`)
+- `--file-list`: CSV with a `file_path` column; used instead of the scan of `--dir`. Every path must end in `.flac`
+- `--output-dir`: Folder for the reports (default: the same as for `convert-flac-to-flac`)
+- `--jobs`: Tracks converted at the same time (default: 3)
+- `--dry-run`: Generate a report of files to convert without converting
+- `--overwrite`: Delete each FLAC once its MP3 is in place. A FLAC whose conversion failed is kept. Ignored with `--dry-run`
 
 ### Structure
 Organize and clean up album directories.

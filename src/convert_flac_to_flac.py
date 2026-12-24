@@ -1,19 +1,20 @@
 ################################################################################
-### convert.py
+### convert_flac_to_flac.py
 ### Copyright (c) 2025, Joshua J Hamilton
 ### This utility program finds 24 bit FLAC files and converts them to 16 bit,
 ### 44 kHz FLAC files using SoX. 
 ### The script features an "overwrite" option to replace the original files.
 ### The script can be run in dry-run mode to generate reports of files to be 
 ### converted and other FLAC files with different bit depths or sample rates.
-### Reports go to --output-dir under fixed names that start with "convert":
-### convert.csv (dry run), convert_failures.csv, convert_errors.csv, and
-### convert_warnings.csv. --output-dir defaults to the library root found
+### Reports go to --output-dir under fixed names that start with
+### "convert_flac_to_flac": convert_flac_to_flac.csv (dry run),
+### convert_flac_to_flac_failures.csv, convert_flac_to_flac_errors.csv, and
+### convert_flac_to_flac_warnings.csv. --output-dir defaults to the library root found
 ### from --dir, or, with only --file-list, the folder the file list is in.
 ### Each report is written on every run that produces it, even when it has
 ### no rows, so a report left by an earlier run is never mistaken for this
-### run's: convert_failures.csv on every --dir scan, convert_errors.csv and
-### convert_warnings.csv on every run that converts.
+### run's: the failures report on every --dir scan, and the errors and
+### warnings reports on every run that converts.
 ################################################################################
 
 ################################################################################
@@ -41,10 +42,10 @@ logger = logging.getLogger(__name__)
 ################################################################################
 
 # Report names, written to --output-dir.
-CONVERT_REPORT = 'convert.csv'
-FAILURE_REPORT = 'convert_failures.csv'
-ERROR_REPORT = 'convert_errors.csv'
-WARNING_REPORT = 'convert_warnings.csv'
+CONVERT_REPORT = 'convert_flac_to_flac.csv'
+FAILURE_REPORT = 'convert_flac_to_flac_failures.csv'
+ERROR_REPORT = 'convert_flac_to_flac_errors.csv'
+WARNING_REPORT = 'convert_flac_to_flac_warnings.csv'
 
 ################################################################################
 ### Define functions
@@ -140,7 +141,7 @@ def get_file_size(file_path: str) -> int:
 
 def resolve_output_dir(args: argparse.Namespace) -> str:
     """
-    The folder convert writes its reports to: --output-dir if given; else
+    The folder a conversion command writes its reports to: --output-dir if given; else
     the library root found from --dir (for popular, the folder holding the
     Super-Genre folders; for classical, --dir itself); else, with only
     --file-list, the folder the file list is in.
@@ -224,7 +225,9 @@ def run(args: argparse.Namespace) -> None:
         for file, _, _ in tqdm(files_to_convert, desc="Converting files"):
             try:
                 original_size = get_file_size(file)
-                output_path = file.replace('.flac', '_converted.flac')
+                # Split off the extension in any case (.flac, .FLAC), so the output
+                # is never the input file.
+                output_path = os.path.splitext(file)[0] + '_converted.flac'
                 error, warning = convert_flac(file, output_path)
                 if error:
                     errors.append((file, error))

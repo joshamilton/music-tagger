@@ -1,7 +1,7 @@
 ################################################################################
-### test_convert.py
+### test_convert_flac_to_flac.py
 ### Copyright (c) 2026, Joshua J Hamilton
-### Unit tests for convert's report names and report folder. FLAC reads and
+### Unit tests for convert_flac_to_flac's report names and report folder. FLAC reads and
 ### sox calls are mocked; the FLAC files are placeholders in a temporary
 ### folder.
 ################################################################################
@@ -13,7 +13,9 @@
 import csv
 from argparse import Namespace
 
-from src.convert import (
+import pytest
+
+from src.convert_flac_to_flac import (
     CONVERT_REPORT,
     ERROR_REPORT,
     FAILURE_REPORT,
@@ -42,7 +44,7 @@ def _popular_library(tmp_path):
 def _mock_metadata(mocker, paths):
     """check_flac_metadata: one 24/96 file, one 16/44.1 file, one unreadable."""
     metadata = {paths['hires']: (24, 96000), paths['cd']: (16, 44100), paths['broken']: None}
-    mocker.patch('src.convert.check_flac_metadata', side_effect=lambda path: metadata[path])
+    mocker.patch('src.convert_flac_to_flac.check_flac_metadata', side_effect=lambda path: metadata[path])
 
 
 def _args(**overrides):
@@ -129,7 +131,7 @@ def test_run_live_writes_error_and_warning_reports(tmp_path, mocker):
             f.write(b"y" * 50)
         return None, "dither clipped 3 samples"
 
-    mocker.patch('src.convert.convert_flac', side_effect=fake_convert)
+    mocker.patch('src.convert_flac_to_flac.convert_flac', side_effect=fake_convert)
 
     run(_args(file_list=str(file_list)))
 
@@ -149,14 +151,14 @@ def test_run_replaces_stale_reports_with_empty_ones(tmp_path, mocker):
     track.write_bytes(b"x" * 100)
     for name in (FAILURE_REPORT, ERROR_REPORT, WARNING_REPORT):
         (root / name).write_text("a row from an earlier run\n")
-    mocker.patch('src.convert.check_flac_metadata', return_value=(24, 96000))
+    mocker.patch('src.convert_flac_to_flac.check_flac_metadata', return_value=(24, 96000))
 
     def fake_convert(file_path, output_path):
         with open(output_path, 'wb') as f:
             f.write(b"y" * 50)
         return None, None
 
-    mocker.patch('src.convert.convert_flac', side_effect=fake_convert)
+    mocker.patch('src.convert_flac_to_flac.convert_flac', side_effect=fake_convert)
 
     run(_args(dir=str(root)))
 
@@ -176,3 +178,31 @@ def test_run_dry_run_leaves_error_and_warning_reports_alone(tmp_path, mocker):
 
     assert (root / ERROR_REPORT).read_text() == "file_path,error\nx,sox FAIL\n"
     assert not (root / WARNING_REPORT).exists()
+
+
+@pytest.mark.parametrize('overwrite', [False, True])
+@pytest.mark.parametrize('sox_fails', [False, True])
+def test_run_never_writes_over_an_uppercase_extension_input(tmp_path, mocker, overwrite, sox_fails):
+    # A .FLAC input once became its own output path: sox wrote over it, and
+    # the cleanup after an error deleted it.
+    album = tmp_path / "Lossless.flac files"
+    album.mkdir()
+    track = album / "01.FLAC"
+    track.write_bytes(b"x" * 100)
+    mocker.patch('src.convert_flac_to_flac.check_flac_metadata', return_value=(24, 96000))
+    outputs = []
+
+    def fake_convert(file_path, output_path):
+        outputs.append(output_path)
+        with open(output_path, 'wb') as f:
+            f.write(b"y" * 50)
+        return ("sox FAIL" if sox_fails else None), None
+
+    mocker.patch('src.convert_flac_to_flac.convert_flac', side_effect=fake_convert)
+
+    run(_args(library_type='classical', dir=str(album), overwrite=overwrite))
+
+    assert outputs == [str(album / "01_converted.flac")]
+    replaced = overwrite and not sox_fails
+    assert track.read_bytes() == (b"y" * 50 if replaced else b"x" * 100)
+    assert (album / "01_converted.flac").exists() == (not overwrite and not sox_fails)

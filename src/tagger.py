@@ -15,7 +15,8 @@ from datetime import datetime
 import pandas as pd
 import catalog
 import cleanup
-import convert
+import convert_flac_to_flac
+import convert_flac_to_mp3
 import mirror
 import read
 import remove_flac
@@ -40,7 +41,7 @@ def validate_inputs(args: argparse.Namespace) -> None:
         --file-list, if given, points at an existing file, and that
         --output-dir, if given, is an existing folder
     For remove-flac: ensures that a valid directory path is given
-    For convert: ensures that either a valid directory or file list is
+    For convert-flac-to-flac and convert-flac-to-mp3: ensures that either a valid directory or file list is
         given, and that --output-dir, if given, is an existing folder
     For structure: ensures that a valid directory path is given
     For standardize: nothing checked here beyond --library-format --
@@ -99,7 +100,7 @@ def validate_inputs(args: argparse.Namespace) -> None:
     elif args.command == 'remove-flac':
         if not args.dir or not os.path.isdir(args.dir):
             raise ValueError("Invalid or missing directory path containing music files.")
-    elif args.command == 'convert':
+    elif args.command in ('convert-flac-to-flac', 'convert-flac-to-mp3'):
         if not args.dir and not args.file_list:
             raise ValueError("You must specify either --dir or --file-list.")
         if args.dir and not os.path.isdir(args.dir):
@@ -286,7 +287,7 @@ def main() -> None:
     remove_flac_parser.add_argument('--dir', '-d', required=True,
                                     help='Directory containing music files')
 
-    convert_parser = subparsers.add_parser('convert', help='Convert FLAC files to 16 bit 44 kHz', parents=[log_parent])
+    convert_parser = subparsers.add_parser('convert-flac-to-flac', help='Convert FLAC files to 16 bit 44 kHz', parents=[log_parent])
     convert_parser.add_argument('--dir', '-d',
                                 help='Directory to scan for FLAC files')
     convert_parser.add_argument('--file-list',
@@ -298,11 +299,47 @@ def main() -> None:
     convert_parser.add_argument(
         '--output-dir',
         help=(
-            'Folder for the convert.csv, convert_failures.csv, convert_errors.csv, and '
-            'convert_warnings.csv reports (default: the library root -- for popular, the '
-            'folder holding the Super-Genre folders, found from --dir; for classical, '
-            '--dir itself; with only --file-list, the folder the file list is in).'
+            'Folder for the convert_flac_to_flac*.csv reports (default: the library root '
+            '-- for popular, the folder holding the Super-Genre folders, found from --dir; '
+            'for classical, --dir itself; with only --file-list, the folder the file list '
+            'is in).'
         ),
+    )
+
+    mp3_parser = subparsers.add_parser(
+        'convert-flac-to-mp3',
+        help='Convert FLAC files to MP3, each next to its FLAC file',
+        parents=[log_parent],
+    )
+    mp3_parser.add_argument('--dir', '-d',
+                            help='Directory to scan for FLAC files')
+    mp3_parser.add_argument(
+        '--file-list',
+        help=(
+            'CSV file with a file_path column listing the FLAC files to convert. '
+            'Used instead of the scan of --dir.'
+        ),
+    )
+    mp3_parser.add_argument('--dry-run', action='store_true',
+                            help='Generate a report of files to convert without converting')
+    mp3_parser.add_argument(
+        '--overwrite', action='store_true',
+        help=(
+            'Delete each FLAC file once its MP3 is in place. A FLAC whose conversion failed '
+            'is kept. Ignored with --dry-run. cleanup --library-format lossless deletes MP3 '
+            'files, so move them out of a Lossless library before running it.'
+        ),
+    )
+    mp3_parser.add_argument(
+        '--output-dir',
+        help=(
+            'Folder for the convert_flac_to_mp3*.csv reports (default: the same as for '
+            'convert-flac-to-flac).'
+        ),
+    )
+    mp3_parser.add_argument(
+        '--jobs', '-j', type=int, default=3,
+        help='Tracks converted at the same time (default 3).',
     )
 
     structure_parser = subparsers.add_parser('structure', help='Organize album directories and Scans.pdf', parents=[log_parent])
@@ -543,8 +580,11 @@ def main() -> None:
         elif args.command == 'remove-flac':
             remove_flac.run(args)
 
-        elif args.command == 'convert':
-            convert.run(args)
+        elif args.command == 'convert-flac-to-flac':
+            convert_flac_to_flac.run(args)
+
+        elif args.command == 'convert-flac-to-mp3':
+            convert_flac_to_mp3.run(args)
 
         elif args.command == 'structure':
             structure.run(args)
